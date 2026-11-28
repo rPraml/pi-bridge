@@ -1,0 +1,359 @@
+package dev.praml.pibridge;
+
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.StreamReadConstraints;
+import tools.jackson.core.json.JsonFactory;
+import tools.jackson.core.json.JsonWriteFeature;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import static dev.praml.pibridge.RpcFailure.Kind.*;
+
+/** One local RPC session. Only the writer touches stdin; neither output reader calls client code. */
+final class PiRpc implements AutoCloseable {
+    static final int FRAME_LIMIT = 256 * 1024;
+    static final int STDOUT_LIMIT = 8 * 1024 * 1024;
+    static final int STDERR_LIMIT = 1024 * 1024;
+    static final JsonMapper JSON = JsonMapper.builder(JsonFactory.builder()
+                    .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(64).build())
+                    .enable(JsonWriteFeature.ESCAPE_NON_ASCII).build())
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                    DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .build();
+
+    private static final int MAX_PENDING = 8;
+    private static final byte[] END_OF_INPUT = {};
+    private static final Duration SHUTDOWN_GRACE = Duration.ofSeconds(1);
+
+    enum Command {
+        STATE("get_state"), PROMPT("prompt");
+
+        final String wireName;
+
+        Command(String wireName) {
+            this.wireName = wireName;
+        }
+    }
+
+    record Settlement(boolean aborted, JsonNode assistant) {}
+
+    static final class Ticket {
+        private final CompletableFuture<JsonNode> response = new CompletableFuture<>();
+
+        private Ticket() {}
+    }
+
+    private record Pending(Command command, CompletableFuture<JsonNode> response) {}
+
+    private final Process process;
+    private final long deadline;
+    private final ArrayBlockingQueue<byte[]> writes = new ArrayBlockingQueue<>(MAX_PENDING + 1);
+    private final Map<String, Pending> pending = new HashMap<>();
+    private final CompletableFuture<Settlement> settled = new CompletableFuture<>();
+    private final Set<ProcessHandle> descendants = new LinkedHashSet<>();
+    private final Thread reader;
+    private final Thread stderr;
+    private final Thread writer;
+    private long nextId;
+    private boolean finishing;
+    private RpcFailure failure;
+    private JsonNode lastAssistant;
+
+    PiRpc(ProcessBuilder builder, Duration timeout) throws RpcFailure {
+        try {
+            process = builder.start();
+        } catch (IOException | SecurityException e) {
+            throw new RpcFailure(START);
+        }
+        deadline = System.nanoTime() + timeout.toNanos();
+        reader = Thread.ofVirtual().name("pi-stdout").start(this::readStdout);
+        stderr = Thread.ofVirtual().name("pi-stderr").start(this::readStderr);
+        writer = Thread.ofVirtual().name("pi-stdin").start(this::writeStdin);
+    }
+
+    synchronized Ticket request(Command command, String message) throws RpcFailure {
+        checkFailure();
+        if (finishing) {
+            throw new RpcFailure(CANCELLED);
+        }
+        if (pending.size() == MAX_PENDING) {
+            throw new RpcFailure(BUSY);
+        }
+        String id = Long.toString(++nextId);
+        var payload = JSON.createObjectNode().put("id", id).put("type", command.wireName);
+        if (command == Command.PROMPT) {
+            payload.put("message", message);
+        }
+        byte[] data = JSON.writeValueAsBytes(payload);
+        if (data.length > FRAME_LIMIT) {
+            throw new RpcFailure(PROTOCOL);
+        }
+        var ticket = new Ticket();
+        pending.put(id, new Pending(command, ticket.response));
+        // The lock prevents the reader from handling a response before registration.
+        writes.add(data);
+        return ticket;
+    }
+
+    Settlement awaitSettlement() throws RpcFailure {
+        return await(settled);
+    }
+
+    JsonNode await(Ticket ticket) throws RpcFailure {
+        return await(ticket.response);
+    }
+
+    private <T> T await(CompletableFuture<T> answer) throws RpcFailure {
+        try {
+            T result = answer.get(remaining(deadline), TimeUnit.NANOSECONDS);
+            if (Thread.currentThread().isInterrupted()) {
+                throw new RpcFailure(CANCELLED);
+            }
+            if (remaining(deadline) == 0) {
+                throw new RpcFailure(TIMEOUT);
+            }
+            synchronized (this) {
+                checkFailure();
+            }
+            return result;
+        } catch (TimeoutException e) {
+            throw new RpcFailure(TIMEOUT);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RpcFailure(CANCELLED);
+        } catch (ExecutionException e) {
+            throw (RpcFailure) e.getCause();
+        }
+    }
+
+    private void writeStdin() {
+        try (var out = process.getOutputStream()) {
+            while (true) {
+                byte[] data = writes.take();
+                if (data == END_OF_INPUT) {
+                    return;
+                }
+                out.write(data);
+                out.write('\n');
+                out.flush();
+            }
+        } catch (IOException e) {
+            fail(IO);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void readStdout() {
+        try (var in = new BufferedInputStream(process.getInputStream())) {
+            var line = new ByteArrayOutputStream();
+            int total = 0;
+            int b;
+            while ((b = in.read()) != -1) {
+                if (++total > STDOUT_LIMIT) {
+                    fail(OUTPUT_LIMIT);
+                    return;
+                }
+                if (b == '\n') {
+                    dispatch(parse(line.toByteArray()));
+                    line.reset();
+                } else if (line.size() == FRAME_LIMIT) {
+                    fail(OUTPUT_LIMIT);
+                    return;
+                } else {
+                    line.write(b);
+                }
+            }
+            synchronized (this) {
+                if (line.size() != 0) {
+                    fail(PROTOCOL);
+                } else if (!finishing || !pending.isEmpty()) {
+                    fail(EOF);
+                }
+            }
+        } catch (RpcFailure e) {
+            fail(e.kind);
+        } catch (IOException e) {
+            fail(IO);
+        }
+    }
+
+    private static JsonNode parse(byte[] bytes) throws RpcFailure {
+        try {
+            int size = bytes.length;
+            if (size > 0 && bytes[size - 1] == '\r') {
+                size--;
+            }
+            // Decode explicitly: Jackson's byte parser can also accept encodings other than UTF-8.
+            String line = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes, 0, size)).toString();
+            return JSON.readTree(line);
+        } catch (IOException | JacksonException e) {
+            throw new RpcFailure(PROTOCOL);
+        }
+    }
+
+    private synchronized void dispatch(JsonNode record) throws RpcFailure {
+        String type = record == null ? null : record.path("type").stringValue(null);
+        if (type == null || type.isEmpty()) {
+            throw new RpcFailure(PROTOCOL);
+        }
+        switch (type) {
+            case "response" -> receiveResponse(record);
+            case "agent_start" -> lastAssistant = null;
+            case "message_end" -> {
+                JsonNode message = record.path("message");
+                if ("assistant".equals(message.path("role").stringValue(null))) {
+                    lastAssistant = message;
+                }
+            }
+            case "agent_settled" -> {
+                if (!record.path("aborted").isBoolean()) {
+                    throw new RpcFailure(PROTOCOL);
+                }
+                settled.complete(new Settlement(record.path("aborted").asBoolean(), lastAssistant));
+            }
+            default -> { /* Do not retain progress, tool records, or extension data. */ }
+        }
+    }
+
+    private void receiveResponse(JsonNode record) throws RpcFailure {
+        String id = record.path("id").stringValue(null);
+        Pending call = pending.get(id);
+        JsonNode success = record.path("success");
+        if (call == null || !call.command().wireName.equals(record.path("command").stringValue(null))
+                || !success.isBoolean() || (!success.asBoolean() && !record.path("error").isString())) {
+            throw new RpcFailure(PROTOCOL);
+        }
+        pending.remove(id);
+        if (success.asBoolean()) {
+            call.response().complete(record.path("data"));
+        } else {
+            call.response().completeExceptionally(new RpcFailure(REJECTED));
+        }
+    }
+
+    private void readStderr() {
+        try (var in = process.getErrorStream()) {
+            byte[] bytes = new byte[8192];
+            int total = 0;
+            int n;
+            while ((n = in.read(bytes)) != -1) {
+                if ((total += n) > STDERR_LIMIT) {
+                    fail(OUTPUT_LIMIT);
+                    return;
+                }
+            }
+        } catch (IOException e) {
+            fail(IO);
+        }
+    }
+
+    private synchronized void fail(RpcFailure.Kind kind) {
+        if (failure == null) {
+            failure = new RpcFailure(kind);
+            pending.values().forEach(call -> call.response().completeExceptionally(failure));
+            pending.clear();
+            settled.completeExceptionally(failure);
+        }
+    }
+
+    private void checkFailure() throws RpcFailure {
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    /** End a successful exchange with stdin EOF, then check exit status and both output streams. */
+    void finish() throws RpcFailure {
+        synchronized (this) {
+            checkFailure();
+            if (!pending.isEmpty() || finishing) {
+                throw new RpcFailure(PROTOCOL);
+            }
+            finishing = true;
+            writes.add(END_OF_INPUT);
+        }
+        process.descendants().forEach(descendants::add);
+        long until = System.nanoTime() + Math.min(remaining(deadline), SHUTDOWN_GRACE.toNanos());
+        try {
+            boolean exited = process.waitFor(remaining(until), TimeUnit.NANOSECONDS);
+            boolean drained = exited && reader.join(Duration.ofNanos(remaining(until)))
+                    && stderr.join(Duration.ofNanos(remaining(until)))
+                    && writer.join(Duration.ofNanos(remaining(until)));
+            synchronized (this) {
+                checkFailure();
+            }
+            if (!drained || remaining(deadline) == 0) {
+                throw new RpcFailure(TIMEOUT);
+            }
+            if (process.exitValue() != 0) {
+                throw new RpcFailure(EXIT);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RpcFailure(CANCELLED);
+        }
+    }
+
+    private static long remaining(long until) {
+        return Math.max(0, until - System.nanoTime());
+    }
+
+    @Override
+    public void close() throws RpcFailure {
+        synchronized (this) {
+            finishing = true;
+            fail(CANCELLED);
+        }
+        writer.interrupt();
+        ProcessHandle root = process.toHandle();
+        process.descendants().forEach(descendants::add);
+        // Best effort only. OS isolation is needed to contain detached or racing descendants.
+        descendants.stream().filter(ProcessHandle::isAlive).forEach(ProcessHandle::destroy);
+        root.destroy();
+        boolean interrupted = Thread.interrupted();
+        try {
+            try {
+                process.waitFor(200, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                interrupted = true;
+            } finally {
+                process.descendants().forEach(descendants::add);
+                descendants.stream().filter(ProcessHandle::isAlive).forEach(ProcessHandle::destroyForcibly);
+                root.destroyForcibly();
+            }
+            long until = System.nanoTime() + SHUTDOWN_GRACE.toNanos();
+            try {
+                if (!process.waitFor(remaining(until), TimeUnit.NANOSECONDS)
+                        || !reader.join(Duration.ofNanos(remaining(until)))
+                        || !stderr.join(Duration.ofNanos(remaining(until)))
+                        || !writer.join(Duration.ofNanos(remaining(until)))) {
+                    throw new RpcFailure(CLEANUP);
+                }
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+}

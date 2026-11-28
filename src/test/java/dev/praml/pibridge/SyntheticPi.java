@@ -1,0 +1,174 @@
+package dev.praml.pibridge;
+
+import tools.jackson.databind.JsonNode;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.List;
+
+import static dev.praml.pibridge.PiRpc.JSON;
+
+/** Fake child speaking only the installed Pi protocol shapes used by the bridge. */
+public final class SyntheticPi {
+    private static final String MARKER = "SYNTHETIC_SENSITIVE_MARKER";
+
+    public static void main(String[] args) throws Exception {
+        String mode = args[0];
+        if ("linger".equals(mode)) {
+            Thread.sleep(60_000);
+            return;
+        }
+        if (args.length > 1) {
+            validateLaunch(Arrays.asList(args).subList(1, args.length));
+        }
+        if ("blocked-input".equals(mode)) {
+            Thread.sleep(60_000);
+            return;
+        }
+        try (var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+            var first = read(in);
+            switch (mode) {
+                case "state", "bad-exit", "late-invalid", "shutdown-hang" -> {
+                    System.err.print(MARKER);
+                    response(first, JSON.createObjectNode().put("isStreaming", false).put("model", MARKER));
+                }
+                case "reverse" -> {
+                    var second = read(in);
+                    emit("{\"type\":\"agent_start\"}");
+                    response(second, JSON.createObjectNode().put("received", 2));
+                    // Raw Unicode separators inside a string must not split a record.
+                    emit("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"first\u2028second\u2029third\"}}\r");
+                    response(first, JSON.createObjectNode().put("received", 1));
+                }
+                case "prompt", "provider-error", "aborted" -> {
+                    require("prompt".equals(first.path("type").stringValue()) && first.path("message").isString());
+                    emit("{\"type\":\"agent_start\"}");
+                    emit("{\"type\":\"agent_end\",\"messages\":[],\"willRetry\":true}");
+                    emit("{\"type\":\"agent_start\"}");
+                    var event = JSON.createObjectNode().put("type", "message_end");
+                    var message = event.putObject("message").put("role", "assistant")
+                            .put("stopReason", "provider-error".equals(mode) ? "error" : "stop")
+                            .put("errorMessage", MARKER);
+                    message.putArray("content").addObject().put("type", "text")
+                            .put("text", first.path("message").stringValue());
+                    emit(event.toString());
+                    emit("{\"type\":\"agent_settled\",\"aborted\":" + "aborted".equals(mode) + "}");
+                    // The caller must not miss a settlement emitted before the prompt response.
+                    response(first, JSON.createObjectNode().put("disposition", "started"));
+                }
+                case "handled", "queued", "unsettled" -> {
+                    response(first, JSON.createObjectNode().put("disposition", "unsettled".equals(mode) ? "started" : mode));
+                }
+                case "rejected" -> emit(JSON.createObjectNode().put("type", "response")
+                        .put("id", first.path("id").stringValue()).put("command", first.path("type").stringValue())
+                        .put("success", false).put("error", MARKER).toString());
+                case "wrong-id", "wrong-command", "invalid-success" -> {
+                    var result = envelope(first);
+                    switch (mode) {
+                        case "wrong-id" -> result.put("id", MARKER);
+                        case "wrong-command" -> result.put("command", MARKER);
+                        default -> result.put("success", "true");
+                    }
+                    emit(result.toString());
+                }
+                case "empty" -> emit("");
+                case "malformed" -> emit("{\"type\":" + MARKER);
+                case "duplicate" -> emit("{\"type\":\"agent_start\",\"type\":\"agent_start\"}");
+                case "trailing" -> emit("{\"type\":\"agent_start\"}{\"type\":\"agent_start\"}");
+                case "invalid-utf8" -> {
+                    System.out.write(new byte[]{(byte) 0xc3, '\n'});
+                    System.out.flush();
+                }
+                case "truncated" -> {
+                    System.out.print(envelope(first));
+                    return;
+                }
+                case "eof" -> { return; }
+                case "long-line" -> System.out.print("x".repeat(PiRpc.FRAME_LIMIT + 1));
+                case "stdout-flood" -> {
+                    String event = "{\"type\":\"message_update\",\"data\":\"" + "x".repeat(64 * 1024) + "\"}";
+                    for (int i = 0; i < 129; i++) {
+                        emit(event);
+                    }
+                }
+                case "stderr-flood" -> {
+                    System.err.print(MARKER);
+                    System.err.print("x".repeat(PiRpc.STDERR_LIMIT));
+                }
+                case "tree" -> {
+                    var child = new ProcessBuilder(javaBin(), "-cp", System.getProperty("java.class.path"),
+                            SyntheticPi.class.getName(), "linger").start();
+                    Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                        try {
+                            child.waitFor();
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }));
+                    String config = System.getenv("PI_CODING_AGENT_DIR");
+                    Path marker = config == null ? Path.of("pids") : Path.of(config, "pids");
+                    Path partial = Files.writeString(marker.resolveSibling("pids.partial"),
+                            ProcessHandle.current().pid() + " " + child.pid());
+                    Files.move(partial, marker, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                }
+                case "hang" -> { }
+                default -> throw new AssertionError("Unexpected fixture mode");
+            }
+            while (in.readLine() != null) { /* Wait for bridge shutdown. */ }
+            if ("bad-exit".equals(mode)) {
+                System.exit(23);
+            }
+            if ("late-invalid".equals(mode)) {
+                emit(MARKER);
+            }
+            if ("shutdown-hang".equals(mode)) {
+                Thread.sleep(60_000);
+            }
+        }
+    }
+
+    private static void validateLaunch(List<String> args) {
+        require(args.equals(List.of("--mode", "rpc", "--no-session", "--no-tools", "--no-extensions",
+                "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files")));
+        require(System.getenv("SYNTHETIC_PARENT_SECRET") == null);
+        require(System.getenv("PATH").equals("/usr/bin:/bin"));
+        var home = Path.of(System.getenv("HOME"));
+        require(home.getParent().equals(Path.of("").toAbsolutePath().getParent()));
+        require(home.toString().equals(System.getenv("TMPDIR")));
+        require(Files.isDirectory(Path.of(System.getenv("PI_CODING_AGENT_DIR"))));
+    }
+
+    private static void require(boolean condition) {
+        if (!condition) {
+            throw new AssertionError("Synthetic fixture assertion failed");
+        }
+    }
+
+    private static JsonNode read(BufferedReader reader) throws Exception {
+        return JSON.readTree(reader.readLine());
+    }
+
+    private static tools.jackson.databind.node.ObjectNode envelope(JsonNode command) {
+        return JSON.createObjectNode().put("type", "response").put("id", command.path("id").stringValue())
+                .put("command", command.path("type").stringValue()).put("success", true);
+    }
+
+    private static void response(JsonNode command, JsonNode data) {
+        var result = envelope(command);
+        result.set("data", data);
+        emit(result.toString());
+    }
+
+    private static void emit(String record) {
+        System.out.writeBytes((record + "\n").getBytes(StandardCharsets.UTF_8));
+        System.out.flush();
+    }
+
+    private static String javaBin() {
+        return Path.of(System.getProperty("java.home"), "bin", "java").toString();
+    }
+}
