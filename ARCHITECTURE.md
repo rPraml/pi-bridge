@@ -1,0 +1,10 @@
+# Architecture
+Accepted stack: Java 25, Spring Boot 4, Maven single module initially, groupId dev.praml, artifactId pi-bridge, package dev.praml.pibridge. JVM first; GraalVM optional. Jackson, Spring JDBC, SQLite, migration tooling (verify compatibility), Spring RestClient, Spring Security OAuth2 and Java MCP SDK when needed. Virtual threads for blocking I/O. No UI, multitenancy or Spring AI initially.
+
+GitHub worker and MCP server feed one policy engine and durable task queue. Both use the same task identity and execution service. GitHub polling initially (configurable, default 60 seconds); GitHub App with least privilege. Human-created issues are discovered automatically, but execution requires verified authorization. MCP Streamable HTTP comes later, with authenticated access and scoped permissions.
+
+Pi adapter launches a fixed executable with argument array via ProcessBuilder, using RPC stdin/stdout and separately drained stderr. Verify actual RPC protocol and installed version. Correlate requests and events, bound message sizes, handle EOF, malformed messages, cancellation and timeouts. ProcessHandle is useful for supervision, not a security boundary. Later run agent in an OS-isolated environment with per-task workspace and restricted network.
+
+Task lifecycle proposal: discovered, awaiting approval, queued, running, blocked, review, completed, failed, cancelled. SQLite transactions enforce one active task per repository/issue, leases and restart reconciliation. Do not blindly replay uncertain side effects. GitHub comments and labels reflect state, not authority. Use immutable repository IDs and approval bound to issue revision/task scope. Worktrees are for Git isolation only. Trusted service performs GitHub writes; agent does not receive GitHub App credentials.
+
+Future MCP tools: submit, status, events, steer, cancel; approval separate from submission and restricted to authorized owner. No arbitrary shell or path parameter. Cloudflare ingress only after security review. No automatic merge/deploy.
