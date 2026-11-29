@@ -97,11 +97,3 @@ jobs:
         run: |
           .baseline-ci/spikes/java25/qodana/format pull
           python3 -B .baseline-ci/scripts/format.py check --repo "$PWD"
-      - name: Show formatting diff for the pilot
-        if: failure()
-        run: |
-          work=$(mktemp -d)
-          git ls-files -z -- '*.java' '*.xml' | git checkout-index -z --stdin --prefix="$work/"
-          .baseline-ci/spikes/java25/qodana/format write "$work"
-          git ls-files -z -- '*.java' '*.xml' |
-            while IFS= read -r -d '' path; do diff -u -- "$path" "$work/$path" || test "$?" = 1; done

@@ -10,15 +10,10 @@ final class RpcFailure extends Exception {
     private static final long serialVersionUID = 1L;
 
     enum Kind {
-        // Process startup and transport.
-        START("could not start Pi"), IO("subprocess I/O failed"), PROTOCOL("invalid Pi RPC record or response"),
-        // Bounded input and output.
-        EOF("Pi closed stdout unexpectedly"), OUTPUT_LIMIT("Pi exceeded an output limit"), BUSY("too many outstanding requests"),
-        // RPC outcomes.
-        REJECTED("Pi rejected the RPC command"), RUN_FAILED("Pi did not complete the prompt successfully"),
-        // Process exit and deadlines.
-        EXIT("Pi exited unsuccessfully"), TIMEOUT("Pi RPC deadline exceeded"),
-        // Local cancellation and cleanup.
+        START("could not start Pi"), IO("subprocess I/O failed"), PROTOCOL("invalid Pi RPC record or response"), // Transport
+        EOF("Pi closed stdout unexpectedly"), OUTPUT_LIMIT("Pi exceeded an output limit"), BUSY("too many outstanding requests"), // Streams
+        REJECTED("Pi rejected the RPC command"), RUN_FAILED("Pi did not complete the prompt successfully"), // RPC outcomes
+        EXIT("Pi exited unsuccessfully"), TIMEOUT("Pi RPC deadline exceeded"), // Process lifecycle
         CANCELLED("Pi RPC cancelled"), CLEANUP("local subprocess cleanup failed");
 
         final String diagnostic;
