@@ -1,7 +1,5 @@
 package dev.praml.pibridge;
 
-import tools.jackson.databind.JsonNode;
-
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -9,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import tools.jackson.databind.JsonNode;
 
 import static dev.praml.pibridge.PiRpc.JSON;
 
@@ -41,7 +40,8 @@ public final class SyntheticPi {
                     emit("{\"type\":\"agent_start\"}");
                     response(second, JSON.createObjectNode().put("received", 2));
                     // Raw Unicode separators inside a string must not split a record.
-                    emit("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"first\u2028second\u2029third\"}}\r");
+                    emit("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\","
+                            + "\"delta\":\"first\u2028second\u2029third\"}}\r");
                     response(first, JSON.createObjectNode().put("received", 1));
                 }
                 case "prompt", "provider-error", "aborted" -> {
@@ -137,7 +137,8 @@ public final class SyntheticPi {
         require(System.getenv("SYNTHETIC_PARENT_SECRET") == null);
         require(System.getenv("PATH").equals("/usr/bin:/bin"));
         var home = Path.of(System.getenv("HOME"));
-        require(home.getParent().equals(Path.of("").toAbsolutePath().getParent()));
+        Path parent = home.getParent();
+        require(parent != null && parent.equals(Path.of("").toAbsolutePath().getParent()));
         require(home.toString().equals(System.getenv("TMPDIR")));
         require(Files.isDirectory(Path.of(System.getenv("PI_CODING_AGENT_DIR"))));
     }

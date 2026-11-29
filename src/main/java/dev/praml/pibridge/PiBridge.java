@@ -1,7 +1,5 @@
 package dev.praml.pibridge;
 
-import tools.jackson.databind.JsonNode;
-
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
@@ -17,9 +15,13 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import org.jspecify.annotations.Nullable;
+import tools.jackson.databind.JsonNode;
 
 import static dev.praml.pibridge.PiRpc.JSON;
-import static dev.praml.pibridge.RpcFailure.Kind.*;
+import static dev.praml.pibridge.RpcFailure.Kind.CLEANUP;
+import static dev.praml.pibridge.RpcFailure.Kind.PROTOCOL;
+import static dev.praml.pibridge.RpcFailure.Kind.RUN_FAILED;
 
 public final class PiBridge {
     static final int PROMPT_LIMIT = 16 * 1024;
@@ -62,15 +64,13 @@ public final class PiBridge {
             return 0;
         }
         Path executable;
-        Path agentDir;
+        @Nullable Path agentDir;
         Duration timeout;
-        boolean prompt;
-        String message;
+        @Nullable String message;
         try {
             if (args.length < 2 || args.length > 3 || !("state".equals(args[0]) || "prompt".equals(args[0]))) {
                 throw new IllegalArgumentException();
             }
-            prompt = "prompt".equals(args[0]);
             executable = absoluteRealPath(args[1]);
             if (!Files.isRegularFile(executable) || !Files.isExecutable(executable)) {
                 throw new IllegalArgumentException();
@@ -85,7 +85,7 @@ public final class PiBridge {
                 throw new IllegalArgumentException();
             }
             timeout = Duration.ofSeconds(seconds);
-            message = prompt ? readPrompt(input) : null;
+            message = "prompt".equals(args[0]) ? readPrompt(input) : null;
         } catch (IllegalArgumentException | IOException | SecurityException e) {
             err.println("pi-bridge: invalid options, local path or prompt input");
             err.println(USAGE);
@@ -98,7 +98,7 @@ public final class PiBridge {
             Path work = Files.createDirectory(scratch.path.resolve("work"));
             Path config = agentDir == null ? Files.createDirectory(home.resolve("agent")) : agentDir;
             try (var rpc = new PiRpc(processBuilder(executable, work, home, config), timeout)) {
-                result = prompt ? prompt(rpc, message) : state(rpc);
+                result = message == null ? state(rpc) : prompt(rpc, message);
                 rpc.finish();
             }
         } catch (RpcFailure e) {
@@ -217,7 +217,7 @@ public final class PiBridge {
                 }
 
                 @Override
-                public FileVisitResult postVisitDirectory(Path dir, IOException error) throws IOException {
+                public FileVisitResult postVisitDirectory(Path dir, @Nullable IOException error) throws IOException {
                     if (error != null) {
                         throw error;
                     }

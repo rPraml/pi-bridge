@@ -1,11 +1,5 @@
 package dev.praml.pibridge;
 
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
-
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -15,12 +9,24 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static dev.praml.pibridge.PiRpc.Command.PROMPT;
 import static dev.praml.pibridge.PiRpc.Command.STATE;
 import static dev.praml.pibridge.PiRpc.JSON;
-import static dev.praml.pibridge.RpcFailure.Kind.*;
-import static org.junit.jupiter.api.Assertions.*;
+import static dev.praml.pibridge.RpcFailure.Kind.BUSY;
+import static dev.praml.pibridge.RpcFailure.Kind.CANCELLED;
+import static dev.praml.pibridge.RpcFailure.Kind.START;
+import static dev.praml.pibridge.RpcFailure.Kind.TIMEOUT;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Timeout(15)
 class PiBridgeTest {
@@ -181,7 +187,7 @@ class PiBridgeTest {
         long deadline = System.nanoTime() + Duration.ofSeconds(6).toNanos();
         while (System.nanoTime() < deadline) {
             if (Files.isRegularFile(file)) {
-                String[] parts = Files.readString(file).trim().split(" ");
+                String[] parts = Files.readString(file).trim().split(" ", -1);
                 if (parts.length == 2 && !parts[1].isEmpty()) {
                     return new long[]{Long.parseLong(parts[0]), Long.parseLong(parts[1])};
                 }

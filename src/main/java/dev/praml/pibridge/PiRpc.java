@@ -1,13 +1,5 @@
 package dev.praml.pibridge;
 
-import tools.jackson.core.JacksonException;
-import tools.jackson.core.StreamReadConstraints;
-import tools.jackson.core.json.JsonFactory;
-import tools.jackson.core.json.JsonWriteFeature;
-import tools.jackson.databind.DeserializationFeature;
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.json.JsonMapper;
-
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -23,8 +15,26 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import org.jspecify.annotations.Nullable;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.StreamReadConstraints;
+import tools.jackson.core.json.JsonFactory;
+import tools.jackson.core.json.JsonWriteFeature;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
-import static dev.praml.pibridge.RpcFailure.Kind.*;
+import static dev.praml.pibridge.RpcFailure.Kind.BUSY;
+import static dev.praml.pibridge.RpcFailure.Kind.CANCELLED;
+import static dev.praml.pibridge.RpcFailure.Kind.CLEANUP;
+import static dev.praml.pibridge.RpcFailure.Kind.EOF;
+import static dev.praml.pibridge.RpcFailure.Kind.EXIT;
+import static dev.praml.pibridge.RpcFailure.Kind.IO;
+import static dev.praml.pibridge.RpcFailure.Kind.OUTPUT_LIMIT;
+import static dev.praml.pibridge.RpcFailure.Kind.PROTOCOL;
+import static dev.praml.pibridge.RpcFailure.Kind.REJECTED;
+import static dev.praml.pibridge.RpcFailure.Kind.START;
+import static dev.praml.pibridge.RpcFailure.Kind.TIMEOUT;
 
 /** One local RPC session. Only the writer touches stdin; neither output reader calls client code. */
 final class PiRpc implements AutoCloseable {
@@ -52,7 +62,7 @@ final class PiRpc implements AutoCloseable {
         }
     }
 
-    record Settlement(boolean aborted, JsonNode assistant) {}
+    record Settlement(boolean aborted, @Nullable JsonNode assistant) {}
 
     static final class Ticket {
         private final CompletableFuture<JsonNode> response = new CompletableFuture<>();
@@ -73,8 +83,8 @@ final class PiRpc implements AutoCloseable {
     private final Thread writer;
     private long nextId;
     private boolean finishing;
-    private RpcFailure failure;
-    private JsonNode lastAssistant;
+    private @Nullable RpcFailure failure;
+    private @Nullable JsonNode lastAssistant;
 
     PiRpc(ProcessBuilder builder, Duration timeout) throws RpcFailure {
         try {
@@ -88,7 +98,7 @@ final class PiRpc implements AutoCloseable {
         writer = Thread.ofVirtual().name("pi-stdin").start(this::writeStdin);
     }
 
-    synchronized Ticket request(Command command, String message) throws RpcFailure {
+    synchronized Ticket request(Command command, @Nullable String message) throws RpcFailure {
         checkFailure();
         if (finishing) {
             throw new RpcFailure(CANCELLED);
@@ -147,7 +157,8 @@ final class PiRpc implements AutoCloseable {
         try (var out = process.getOutputStream()) {
             while (true) {
                 byte[] data = writes.take();
-                if (data == END_OF_INPUT) {
+                // A serialized request is never empty; an empty frame signals shutdown.
+                if (data.length == 0) {
                     return;
                 }
                 out.write(data);
@@ -195,7 +206,7 @@ final class PiRpc implements AutoCloseable {
         }
     }
 
-    private static JsonNode parse(byte[] bytes) throws RpcFailure {
+    private static @Nullable JsonNode parse(byte[] bytes) throws RpcFailure {
         try {
             int size = bytes.length;
             if (size > 0 && bytes[size - 1] == '\r') {
@@ -209,8 +220,11 @@ final class PiRpc implements AutoCloseable {
         }
     }
 
-    private synchronized void dispatch(JsonNode record) throws RpcFailure {
-        String type = record == null ? null : record.path("type").stringValue(null);
+    private synchronized void dispatch(@Nullable JsonNode record) throws RpcFailure {
+        if (record == null) {
+            throw new RpcFailure(PROTOCOL);
+        }
+        String type = record.path("type").stringValue(null);
         if (type == null || type.isEmpty()) {
             throw new RpcFailure(PROTOCOL);
         }
@@ -267,10 +281,11 @@ final class PiRpc implements AutoCloseable {
 
     private synchronized void fail(RpcFailure.Kind kind) {
         if (failure == null) {
-            failure = new RpcFailure(kind);
-            pending.values().forEach(call -> call.response().completeExceptionally(failure));
+            var error = new RpcFailure(kind);
+            failure = error;
+            pending.values().forEach(call -> call.response().completeExceptionally(error));
             pending.clear();
-            settled.completeExceptionally(failure);
+            settled.completeExceptionally(error);
         }
     }
 

@@ -1,7 +1,12 @@
 package dev.praml.pibridge;
 
+import java.io.Serial;
+
 /** Only bridge-owned diagnostics cross the CLI boundary. */
 final class RpcFailure extends Exception {
+    @Serial
+    private static final long serialVersionUID = 1L;
+
     enum Kind {
         START("could not start Pi"), IO("subprocess I/O failed"),
         PROTOCOL("invalid Pi RPC record or response"), EOF("Pi closed stdout unexpectedly"),
