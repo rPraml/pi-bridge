@@ -59,4 +59,25 @@
             </plugin>
         </plugins>
     </build>
+    <profiles>
+        <profile>
+            <id>packaged-dependencies</id>
+            <!-- Repackage embeds loader classes and jarmode-tools outside the application dependency graph. -->
+            <dependencies>
+                <dependency>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-jarmode-tools</artifactId>
+                    <version>${spring-boot.version}</version>
+                    <scope>runtime</scope>
+                    <exclusions>
+                        <!-- Repackage embeds the tools and loader, not the tools' Spring Core dependency. -->
+                        <exclusion>
+                            <groupId>org.springframework</groupId>
+                            <artifactId>spring-core</artifactId>
+                        </exclusion>
+                    </exclusions>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
 </project>

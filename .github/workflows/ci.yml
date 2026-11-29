@@ -28,6 +28,28 @@ jobs:
           cache: maven
           overwrite-settings: false
       - run: mvn -B -ntp clean verify
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: maven-reports
+          path: |
+            target/surefire-reports/TEST-*.xml
+            target/site/jacoco/jacoco.xml
+          retention-days: 7
+
+  dependencies:
+    name: Dependency vulnerabilities and licenses
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          overwrite-settings: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: rPraml/baseline
@@ -47,15 +69,7 @@ jobs:
           export PYTHONPATH="$work/python"
           python3 -m pip --isolated --disable-pip-version-check install --require-hashes --only-binary=:all: \
             --target "$PYTHONPATH" -r .baseline-ci/.github/baseline-security-requirements.txt
-          python3 -B "$work/scripts/security_maven.py" --scanner "$work/osv"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ !cancelled() }}
-        with:
-          name: maven-reports
-          path: |
-            target/surefire-reports/TEST-*.xml
-            target/site/jacoco/jacoco.xml
-          retention-days: 7
+          MAVEN_ARGS=-Ppackaged-dependencies python3 -B "$work/scripts/security_maven.py" --scanner "$work/osv"
 
   gitleaks:
     name: Gitleaks (redacted)
