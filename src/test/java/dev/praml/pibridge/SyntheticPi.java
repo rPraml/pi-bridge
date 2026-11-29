@@ -5,13 +5,16 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import tools.jackson.databind.JsonNode;
 
 import static dev.praml.pibridge.PiRpc.JSON;
 
-/** Fake child speaking only the installed Pi protocol shapes used by the bridge. */
+/**
+ * Fake child speaking only the installed Pi protocol shapes used by the bridge.
+ */
 public final class SyntheticPi {
     private static final String MARKER = "SYNTHETIC_SENSITIVE_MARKER";
 
@@ -40,8 +43,8 @@ public final class SyntheticPi {
                     emit("{\"type\":\"agent_start\"}");
                     response(second, JSON.createObjectNode().put("received", 2));
                     // Raw Unicode separators inside a string must not split a record.
-                    emit("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\","
-                            + "\"delta\":\"first\u2028second\u2029third\"}}\r");
+                    String prefix = "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",";
+                    emit(prefix + "\"delta\":\"first\u2028second\u2029third\"}}\r");
                     response(first, JSON.createObjectNode().put("received", 1));
                 }
                 case "prompt", "provider-error", "aborted" -> {
@@ -50,11 +53,12 @@ public final class SyntheticPi {
                     emit("{\"type\":\"agent_end\",\"messages\":[],\"willRetry\":true}");
                     emit("{\"type\":\"agent_start\"}");
                     var event = JSON.createObjectNode().put("type", "message_end");
-                    var message = event.putObject("message").put("role", "assistant")
+                    var message = event
+                            .putObject("message")
+                            .put("role", "assistant")
                             .put("stopReason", "provider-error".equals(mode) ? "error" : "stop")
                             .put("errorMessage", MARKER);
-                    message.putArray("content").addObject().put("type", "text")
-                            .put("text", first.path("message").stringValue());
+                    message.putArray("content").addObject().put("type", "text").put("text", first.path("message").stringValue());
                     emit(event.toString());
                     emit("{\"type\":\"agent_settled\",\"aborted\":" + "aborted".equals(mode) + "}");
                     // The caller must not miss a settlement emitted before the prompt response.
@@ -63,9 +67,14 @@ public final class SyntheticPi {
                 case "handled", "queued", "unsettled" -> {
                     response(first, JSON.createObjectNode().put("disposition", "unsettled".equals(mode) ? "started" : mode));
                 }
-                case "rejected" -> emit(JSON.createObjectNode().put("type", "response")
-                        .put("id", first.path("id").stringValue()).put("command", first.path("type").stringValue())
-                        .put("success", false).put("error", MARKER).toString());
+                case "rejected" -> emit(JSON
+                        .createObjectNode()
+                        .put("type", "response")
+                        .put("id", first.path("id").stringValue())
+                        .put("command", first.path("type").stringValue())
+                        .put("success", false)
+                        .put("error", MARKER)
+                        .toString());
                 case "wrong-id", "wrong-command", "invalid-success" -> {
                     var result = envelope(first);
                     switch (mode) {
@@ -87,7 +96,9 @@ public final class SyntheticPi {
                     System.out.print(envelope(first));
                     return;
                 }
-                case "eof" -> { return; }
+                case "eof" -> {
+                    return;
+                }
                 case "long-line" -> System.out.print("x".repeat(PiRpc.FRAME_LIMIT + 1));
                 case "stdout-flood" -> {
                     String event = "{\"type\":\"message_update\",\"data\":\"" + "x".repeat(64 * 1024) + "\"}";
@@ -100,8 +111,8 @@ public final class SyntheticPi {
                     System.err.print("x".repeat(PiRpc.STDERR_LIMIT));
                 }
                 case "tree" -> {
-                    var child = new ProcessBuilder(javaBin(), "-cp", System.getProperty("java.class.path"),
-                            SyntheticPi.class.getName(), "linger").start();
+                    String classPath = System.getProperty("java.class.path");
+                    var child = new ProcessBuilder(javaBin(), "-cp", classPath, SyntheticPi.class.getName(), "linger").start();
                     Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                         try {
                             child.waitFor();
@@ -111,11 +122,13 @@ public final class SyntheticPi {
                     }));
                     String config = System.getenv("PI_CODING_AGENT_DIR");
                     Path marker = config == null ? Path.of("pids") : Path.of(config, "pids");
-                    Path partial = Files.writeString(marker.resolveSibling("pids.partial"),
-                            ProcessHandle.current().pid() + " " + child.pid());
+                    Path partial = Files.writeString(marker.resolveSibling("pids.partial"), ProcessHandle
+                            .current()
+                            .pid() + " " + child.pid());
                     Files.move(partial, marker, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
                 }
-                case "hang" -> { }
+                case "hang" -> {
+                }
                 default -> throw new AssertionError("Unexpected fixture mode");
             }
             while (in.readLine() != null) { /* Wait for bridge shutdown. */ }
@@ -132,8 +145,9 @@ public final class SyntheticPi {
     }
 
     private static void validateLaunch(List<String> args) {
-        require(args.equals(List.of("--mode", "rpc", "--no-session", "--no-tools", "--no-extensions",
-                "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files")));
+        var expected = new ArrayList<>(List.of("--mode", "rpc", "--no-session", "--no-tools", "--no-extensions"));
+        expected.addAll(List.of("--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files"));
+        require(args.equals(expected));
         require(System.getenv("SYNTHETIC_PARENT_SECRET") == null);
         require(System.getenv("PATH").equals("/usr/bin:/bin"));
         var home = Path.of(System.getenv("HOME"));
@@ -154,8 +168,12 @@ public final class SyntheticPi {
     }
 
     private static tools.jackson.databind.node.ObjectNode envelope(JsonNode command) {
-        return JSON.createObjectNode().put("type", "response").put("id", command.path("id").stringValue())
-                .put("command", command.path("type").stringValue()).put("success", true);
+        return JSON
+                .createObjectNode()
+                .put("type", "response")
+                .put("id", command.path("id").stringValue())
+                .put("command", command.path("type").stringValue())
+                .put("success", true);
     }
 
     private static void response(JsonNode command, JsonNode data) {

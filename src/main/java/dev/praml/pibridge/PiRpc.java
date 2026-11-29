@@ -36,16 +36,20 @@ import static dev.praml.pibridge.RpcFailure.Kind.REJECTED;
 import static dev.praml.pibridge.RpcFailure.Kind.START;
 import static dev.praml.pibridge.RpcFailure.Kind.TIMEOUT;
 
-/** One local RPC session. Only the writer touches stdin; neither output reader calls client code. */
+/**
+ * One local RPC session. Only the writer touches stdin; neither output reader calls client code.
+ */
 final class PiRpc implements AutoCloseable {
     static final int FRAME_LIMIT = 256 * 1024;
     static final int STDOUT_LIMIT = 8 * 1024 * 1024;
     static final int STDERR_LIMIT = 1024 * 1024;
-    static final JsonMapper JSON = JsonMapper.builder(JsonFactory.builder()
+    static final JsonMapper JSON = JsonMapper
+            .builder(JsonFactory
+                    .builder()
                     .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(64).build())
-                    .enable(JsonWriteFeature.ESCAPE_NON_ASCII).build())
-            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
-                    DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                    .enable(JsonWriteFeature.ESCAPE_NON_ASCII)
+                    .build())
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
             .build();
 
     private static final int MAX_PENDING = 8;
@@ -62,15 +66,18 @@ final class PiRpc implements AutoCloseable {
         }
     }
 
-    record Settlement(boolean aborted, @Nullable JsonNode assistant) {}
+    record Settlement(boolean aborted, @Nullable JsonNode assistant) {
+    }
 
     static final class Ticket {
         private final CompletableFuture<JsonNode> response = new CompletableFuture<>();
 
-        private Ticket() {}
+        private Ticket() {
+        }
     }
 
-    private record Pending(Command command, CompletableFuture<JsonNode> response) {}
+    private record Pending(Command command, CompletableFuture<JsonNode> response) {
+    }
 
     private final Process process;
     private final long deadline;
@@ -250,9 +257,11 @@ final class PiRpc implements AutoCloseable {
     private void receiveResponse(JsonNode record) throws RpcFailure {
         String id = record.path("id").stringValue(null);
         Pending call = pending.get(id);
+        String command = record.path("command").stringValue(null);
         JsonNode success = record.path("success");
-        if (call == null || !call.command().wireName.equals(record.path("command").stringValue(null))
-                || !success.isBoolean() || (!success.asBoolean() && !record.path("error").isString())) {
+        JsonNode error = record.path("error");
+        boolean badStatus = !success.isBoolean() || (!success.asBoolean() && !error.isString());
+        if (call == null || !call.command().wireName.equals(command) || badStatus) {
             throw new RpcFailure(PROTOCOL);
         }
         pending.remove(id);
@@ -289,13 +298,22 @@ final class PiRpc implements AutoCloseable {
         }
     }
 
+    private boolean awaitStreams(long until) throws InterruptedException {
+        if (!reader.join(Duration.ofNanos(remaining(until)))) {
+            return false;
+        }
+        return stderr.join(Duration.ofNanos(remaining(until))) && writer.join(Duration.ofNanos(remaining(until)));
+    }
+
     private void checkFailure() throws RpcFailure {
         if (failure != null) {
             throw failure;
         }
     }
 
-    /** End a successful exchange with stdin EOF, then check exit status and both output streams. */
+    /**
+     * End a successful exchange with stdin EOF, then check exit status and both output streams.
+     */
     void finish() throws RpcFailure {
         synchronized (this) {
             checkFailure();
@@ -309,9 +327,7 @@ final class PiRpc implements AutoCloseable {
         long until = System.nanoTime() + Math.min(remaining(deadline), SHUTDOWN_GRACE.toNanos());
         try {
             boolean exited = process.waitFor(remaining(until), TimeUnit.NANOSECONDS);
-            boolean drained = exited && reader.join(Duration.ofNanos(remaining(until)))
-                    && stderr.join(Duration.ofNanos(remaining(until)))
-                    && writer.join(Duration.ofNanos(remaining(until)));
+            boolean drained = exited && awaitStreams(until);
             synchronized (this) {
                 checkFailure();
             }
@@ -356,10 +372,7 @@ final class PiRpc implements AutoCloseable {
             }
             long until = System.nanoTime() + SHUTDOWN_GRACE.toNanos();
             try {
-                if (!process.waitFor(remaining(until), TimeUnit.NANOSECONDS)
-                        || !reader.join(Duration.ofNanos(remaining(until)))
-                        || !stderr.join(Duration.ofNanos(remaining(until)))
-                        || !writer.join(Duration.ofNanos(remaining(until)))) {
+                if (!process.waitFor(remaining(until), TimeUnit.NANOSECONDS) || !awaitStreams(until)) {
                     throw new RpcFailure(CLEANUP);
                 }
             } catch (InterruptedException e) {

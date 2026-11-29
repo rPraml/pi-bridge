@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -27,7 +28,8 @@ public final class PiBridge {
     static final int PROMPT_LIMIT = 16 * 1024;
     private static final String USAGE = "Usage: java -jar pi-bridge-0.0.1.jar state|prompt /absolute/path/to/pi [timeout-seconds]";
 
-    private PiBridge() {}
+    private PiBridge() {
+    }
 
     public static void main(String[] args) {
         Thread caller = Thread.currentThread();
@@ -130,8 +132,8 @@ public final class PiBridge {
     }
 
     static ProcessBuilder processBuilder(Path executable, Path work, Path home, Path config) {
-        var builder = new ProcessBuilder(executable.toString(), "--mode", "rpc", "--no-session", "--no-tools",
-                "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files");
+        var builder = new ProcessBuilder(executable.toString(), "--mode", "rpc", "--no-session", "--no-tools", "--no-extensions");
+        builder.command().addAll(List.of("--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files"));
         builder.directory(work.toFile());
         var childEnv = builder.environment();
         childEnv.clear();
