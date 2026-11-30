@@ -8,7 +8,13 @@ Threats: malicious issue text/comments, repository instructions, compromised dep
 - Enforce concurrency, time, disk, output and cost budgets where supported. Terminate process trees using OS isolation in production. Audit authorization, task transitions and external effects without storing secrets.
 - MCP: TLS, OAuth compatible with client, audience/scope checks, rate limits, origin validation where applicable, no unauthenticated public endpoint. Cloudflare is not a substitute for application authorization.
 - Human approval for push/PR policy, merge and release; no automatic deployment. Protect main. Test adversarial inputs and restart behavior.
-- This is experimental and for trusted local prompts only, not safe for untrusted issues or public exposure. Use a trusted launcher and dedicated, non-production profile; fixed launch arguments disable tools, extensions and session persistence. Observe the [local queue requirements](README.md#local-queue): private directory and stable files on a local filesystem, one worker, plaintext storage with offline retention management. No production credentials in tests. Report vulnerabilities privately to the repository owner; public reporting channel before publication.
+- Execution is experimental; use trusted local prompts or synthetic GitHub trials only, not real untrusted issues or public exposure. Use a trusted launcher and dedicated, non-production profile; fixed launch arguments disable tools, extensions and session persistence. Observe the [local queue requirements](README.md#local-queue): private directory and stable files on a local filesystem, one worker, plaintext storage with offline retention management. No production credentials in tests. Report vulnerabilities privately to the repository owner; public reporting channel before publication.
+
+## GitHub intake trust boundary
+
+- Trust the local operator, configuration and private SQLite storage. App JWTs and short-lived installation tokens are used only by the bridge. Provision selected-repository installations and narrowly scoped permissions; a compromised bridge identity can still exercise its installation privileges.
+- Approval is checked against GitHub identities, current memberships and the exact comment revision. Seconds-resolution timestamps and multiple REST calls are not atomic proof of human intent. Status reactions never approve work. Treat all remote text and model results as untrusted.
+- Polling never schedules a worker. Explicit digest-matched one-shot dispatch uses tools-disabled Pi, not the credential-bearing Docker worker. A tools-disabled process is not an OS sandbox. Keep real external execution disabled until the owner reviews isolation and credential/egress boundaries. See [GitHub setup and limitations](GITHUB.md).
 
 ## Docker trust boundary
 
