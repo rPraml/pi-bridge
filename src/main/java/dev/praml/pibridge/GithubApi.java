@@ -166,17 +166,11 @@ final class GithubApi {
         throw new IOException("GitHub response lacks a valid Date header");
     }
 
-    private ProcessBuilder command(URI endpoint, @Nullable String reaction) {
-        String method = reaction == null ? "GET" : "POST";
-        var args = new ArrayList<>(List.of(executable.toString(), "api", "--hostname", HOST, "--include", "--method", method));
-        args.addAll(List.of("-H", "Accept: application/vnd.github+json"));
-        args.addAll(List.of("-H", "X-GitHub-Api-Version: 2022-11-28", "-H", "Cache-Control: no-cache"));
-        if (reaction != null) {
-            args.addAll(List.of("-f", "content=" + reaction));
-        }
-        args.addAll(List.of("--", endpoint.toString()));
-        var builder = new ProcessBuilder(args).directory(Path.of("/").toFile());
-        var env = builder.environment();
+    JsonNode post(String path, JsonNode body) throws IOException, InterruptedException {
+        return json(send(endpoint(path), null, JSON.writeValueAsBytes(body), deadline(REQUEST_TIMEOUT), 201).body);
+    }
+
+    void hostEnvironment(Map<String, String> env) {
         env.clear();
         env.putAll(session);
         env.put("HOME", home.toString());
@@ -184,13 +178,42 @@ final class GithubApi {
         env.put("NO_COLOR", "1");
         env.put("GH_PROMPT_DISABLED", "1");
         env.put("GH_NO_UPDATE_NOTIFIER", "1");
-        return builder
-                .redirectInput(ProcessBuilder.Redirect.from(Path.of("/dev/null").toFile()))
-                .redirectError(ProcessBuilder.Redirect.DISCARD);
+    }
+
+    Path executable() {
+        return executable;
+    }
+
+    private ProcessBuilder command(URI endpoint, @Nullable String reaction, boolean jsonInput) {
+        String method = reaction == null && !jsonInput ? "GET" : "POST";
+        var args = new ArrayList<>(List.of(executable.toString(), "api", "--hostname", HOST, "--include", "--method", method));
+        args.addAll(List.of("-H", "Accept: application/vnd.github+json"));
+        args.addAll(List.of("-H", "X-GitHub-Api-Version: 2022-11-28", "-H", "Cache-Control: no-cache"));
+        if (reaction != null) {
+            args.addAll(List.of("-f", "content=" + reaction));
+        }
+        if (jsonInput) {
+            args.addAll(List.of("--input", "-"));
+        }
+        args.addAll(List.of("--", endpoint.toString()));
+        var builder = new ProcessBuilder(args).directory(Path.of("/").toFile());
+        hostEnvironment(builder.environment());
+        if (!jsonInput) {
+            builder.redirectInput(ProcessBuilder.Redirect.from(Path.of("/dev/null").toFile()));
+        }
+        return builder.redirectError(ProcessBuilder.Redirect.DISCARD);
     }
 
     private Response send(URI endpoint,
             @Nullable String reaction,
+            long operationDeadline,
+            int... expected) throws IOException, InterruptedException {
+        return send(endpoint, reaction, null, operationDeadline, expected);
+    }
+
+    private Response send(URI endpoint,
+            @Nullable String reaction,
+            byte @Nullable [] input,
             long operationDeadline,
             int... expected) throws IOException, InterruptedException {
         long end = Math.min(Math.min(operationDeadline, deadline(REQUEST_TIMEOUT)), scopeDeadline.orElse(Long.MAX_VALUE));
@@ -198,7 +221,14 @@ final class GithubApi {
         if (Thread.interrupted()) {
             throw new InterruptedException();
         }
-        var process = command(endpoint, reaction).start();
+        var process = command(endpoint, reaction, input != null).start();
+        Thread writer = input == null ? null : Thread.ofVirtual().start(() -> {
+            try (var stdin = process.getOutputStream()) {
+                stdin.write(input);
+            } catch (IOException ignored) {
+                // The HTTP response and gh exit status determine the operation's outcome.
+            }
+        });
         var output = new FutureTask<>(() -> process.getInputStream().readNBytes(HEADER_LIMIT + BODY_LIMIT + 1));
         var reader = Thread.ofVirtual().name("gh-api-output").start(output);
         try {
@@ -221,6 +251,9 @@ final class GithubApi {
             }
             throw apiFailure(response);
         } finally {
+            if (writer != null) {
+                writer.interrupt();
+            }
             if (process.isAlive()) {
                 process.descendants().forEach(ProcessHandle::destroyForcibly);
                 process.destroyForcibly();

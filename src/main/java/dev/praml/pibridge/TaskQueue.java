@@ -26,7 +26,7 @@ final class TaskQueue {
     static final int TASK_LIMIT = 1_000;
     static final int PAGE_SIZE = 100;
     static final int RESULT_LIMIT = 256 * 1024;
-    private static final int SCHEMA_VERSION = 3;
+    private static final int SCHEMA_VERSION = 4;
     private static final String COLUMNS = "id, retry_of, state, created_at, updated_at";
 
     enum State {
@@ -152,9 +152,18 @@ final class TaskQueue {
                             ) STRICT
                             """);
                 }
-                if (version >= 0 && version < SCHEMA_VERSION) {
+                if (version >= 0 && version < 3) {
                     GithubStore.migrate(sql);
-                    sql.executeUpdate("PRAGMA user_version = 3");
+                }
+                if (version >= 0 && version < 4) {
+                    sql.executeUpdate("""
+                            CREATE TABLE github_publication (
+                                task_id TEXT NOT NULL PRIMARY KEY REFERENCES tasks(id),
+                                repository INTEGER NOT NULL, slug TEXT NOT NULL, thread INTEGER NOT NULL,
+                                observer INTEGER NOT NULL, base TEXT NOT NULL, base_commit TEXT NOT NULL, commit_sha TEXT NOT NULL
+                            ) STRICT
+                            """);
+                    sql.executeUpdate("PRAGMA user_version = 4");
                 } else if (version != SCHEMA_VERSION) {
                     throw Refusal.Kind.SCHEMA.error();
                 }
@@ -274,6 +283,9 @@ final class TaskQueue {
             switch (task.state) {
                 case QUEUED -> change(connection, id, State.QUEUED, null, State.CANCELLED, null, null, "CANCELLED_BEFORE_CLAIM");
                 case RUNNING -> {
+                    if (publication(connection, id) != null) {
+                        return task; // The remote-write fence won; a push or PR may already exist.
+                    }
                     String owner = owner(connection, id);
                     change(connection, id, State.RUNNING, owner, State.CANCEL_REQUESTED, owner, null, "CANCEL_REQUESTED");
                 }
@@ -321,6 +333,57 @@ final class TaskQueue {
             change(connection, claim.id, State.QUEUED, null, State.RUNNING, worker, null, "CLAIMED");
             return claim;
         });
+    }
+
+    record Publication(long repository, String slug, int thread, long observer, String base, String baseCommit, String commit) {
+    }
+
+    boolean beginPublication(Claim claim, Publication publication) throws SQLException, Refusal {
+        return transaction(true, connection -> {
+            if (Thread.currentThread().isInterrupted()) {
+                return false;
+            }
+            try (var insert = connection.prepareStatement("""
+                    INSERT INTO github_publication (task_id, repository, slug, thread, observer, base, base_commit, commit_sha)
+                    SELECT id, ?, ?, ?, ?, ?, ?, ? FROM tasks
+                    WHERE id = ? AND github = 1 AND state = 'RUNNING' AND owner = ?
+                    """)) {
+                insert.setLong(1, publication.repository);
+                insert.setString(2, publication.slug);
+                insert.setInt(3, publication.thread);
+                insert.setLong(4, publication.observer);
+                insert.setString(5, publication.base);
+                insert.setString(6, publication.baseCommit);
+                insert.setString(7, publication.commit);
+                insert.setString(8, claim.id.toString());
+                insert.setString(9, claim.owner);
+                if (insert.executeUpdate() != 1) {
+                    return false;
+                }
+            }
+            audit(connection, claim.id, State.RUNNING, State.RUNNING, "GITHUB_PUBLICATION_STARTED", now());
+            return true;
+        });
+    }
+
+    @Nullable Publication publication(UUID id) throws SQLException, Refusal {
+        return transaction(false, connection -> publication(connection, id));
+    }
+
+    private static @Nullable Publication publication(Connection connection, UUID id) throws SQLException {
+        String select = "SELECT * FROM github_publication WHERE task_id = ?";
+        try (var query = sql(connection, select, id.toString()); var rows = query.executeQuery()) {
+            if (!rows.next()) {
+                return null;
+            }
+            long repository = rows.getLong("repository");
+            String slug = rows.getString("slug");
+            int thread = rows.getInt("thread");
+            long observer = rows.getLong("observer");
+            var base = rows.getString("base");
+            var baseCommit = rows.getString("base_commit");
+            return new Publication(repository, slug, thread, observer, base, baseCommit, rows.getString("commit_sha"));
+        }
     }
 
     Set<UUID> cancellationRequests(String worker) throws SQLException {

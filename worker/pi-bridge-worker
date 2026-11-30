@@ -1,6 +1,28 @@
 #!/bin/sh
 set -eu
 umask 077
+case "${1:-}" in
+    --bridge-code|--bridge-test)
+        mode=$1
+        commit=$2
+        shift 2
+        # Open no repository-controlled hooks, helpers or submodules. Only stdout from Pi is RPC.
+        git -c core.hooksPath=/dev/null clone --no-checkout --no-tags --depth=1 \
+            file:///dispatch-source /workspace >&2
+        git -c core.hooksPath=/dev/null checkout --detach "$commit" >&2
+        test "$(git rev-parse HEAD)" = "$commit"
+        if [ "$mode" = --bridge-test ]; then
+            exec "$@"
+        fi
+        cp /dispatch-auth.json /pi-agent/auth.json
+        chmod 0600 /pi-agent/auth.json
+        /usr/local/bin/pi "$@"
+        git -c core.hooksPath=/dev/null add -A -- . >&2
+        git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --binary --full-index \
+            --cached "$commit" -- > /dispatch.patch
+        exit
+        ;;
+esac
 if [ "$(id -u)" = 0 ] || [ ! -r /pi-agent/auth.json ] || [ ! -w /pi-agent/auth.json ]; then
     echo "worker requires a non-root user and a readable/writable Pi auth file" >&2
     exit 1

@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.core.JacksonException;
 
@@ -24,9 +25,13 @@ final class GithubCli {
     }
 
     static int run(String[] args, Map<String, String> env, PrintStream out, PrintStream err) {
+        return run(args, env, out, err, Path.of("/usr/bin/docker"));
+    }
+
+    static int run(String[] args, Map<String, String> env, PrintStream out, PrintStream err, Path dockerCli) {
         try {
-            if (args.length > 1 && "run".equals(args[1])) {
-                err.println("pi-bridge: GitHub execution requires an isolated worker; preview only");
+            if (args.length > 1 && "run".equals(args[1]) && !"owner-approved".equals(env.get("PI_BRIDGE_GITHUB_ACCEPT_RISK"))) {
+                err.println("pi-bridge: GitHub dispatch is disabled without explicit owner acceptance (see GITHUB.md)");
                 return 1;
             }
             require(args.length >= 4);
@@ -34,6 +39,8 @@ final class GithubCli {
             switch (command) {
                 case "poll" -> require(args.length == 4 || (args.length == 5 && "--once".equals(args[4])));
                 case "preview" -> require(args.length == 6);
+                case "run" -> require(args.length == 11 && args[6].matches("[0-9a-f]{64}"));
+                case "reconcile" -> require(args.length == 5);
                 default -> throw new IllegalArgumentException();
             }
             var config = GithubConfig.load(Path.of(args[2]));
@@ -44,9 +51,42 @@ final class GithubCli {
                 poll(config, database, api, clock, err, args.length == 5);
                 return 0;
             }
+            if ("reconcile".equals(command)) {
+                var id = UUID.fromString(args[4]);
+                var publication = new TaskQueue(database).publication(id);
+                if (publication == null || config
+                        .sections()
+                        .values()
+                        .stream()
+                        .noneMatch(section -> section.repositories().contains(publication.slug().toLowerCase(Locale.ROOT)))) {
+                    err.println("pi-bridge: no in-scope publication intent for this task");
+                    return 1;
+                }
+                out.println(GithubDispatch.reconcile(api, publication, id));
+                return 0;
+            }
             int thread = Integer.parseInt(args[5]);
             require(thread > 0);
             String repository = args[4].toLowerCase(Locale.ROOT);
+            if ("run".equals(command)) {
+                var docker = DockerWorker.github(args[8], env, args[9], dockerCli);
+                var git = new GithubGit(api, env.getOrDefault("PI_BRIDGE_GIT", "/usr/bin/git"));
+                var dispatch = new GithubDispatch(api, git, docker, args[7], args[10], err);
+                String digest = args[6];
+                LocalWorker.GithubGate gate = (queue, owner) -> {
+                    return claim(config, api, clock, repository, thread, digest, queue, owner, dispatch::scope);
+                };
+                var task = new LocalWorker(docker, err).runGithub(database, gate, dispatch::execute);
+                if (task == null) {
+                    return notReady(err);
+                }
+                if (task.state() == TaskQueue.State.SUCCEEDED) {
+                    out.println(new TaskQueue(database).status(task.id()).result());
+                    return 0;
+                }
+                out.println(JSON.createObjectNode().put("task", task.id().toString()).put("state", task.state().name()));
+                return 1;
+            }
             var lock = database.lockGithub();
             try (lock) {
                 var intake = new GithubIntake(config, api, new GithubStore(new TaskQueue(database)), clock);
@@ -58,6 +98,12 @@ final class GithubCli {
                 out.println(JSON.createObjectNode().put("digest", batch.digest()).put("prompt", batch.prompt()));
                 return 0;
             }
+        } catch (DockerWorker.InvalidOptions e) {
+            err.println("pi-bridge: " + e.getMessage());
+            return 2;
+        } catch (DockerWorker.Failure e) {
+            err.println("pi-bridge: " + e.getMessage());
+            return 1;
         } catch (IllegalArgumentException e) {
             err.println("pi-bridge: invalid GitHub configuration or command (see --help)");
             return 2;
@@ -73,7 +119,14 @@ final class GithubCli {
         }
     }
 
-    // Exercised with synthetic Pi; no public command may call this without an isolated adapter.
+    @FunctionalInterface
+    private interface ScopeCheck {
+        void check(GithubIntake.Repository repository,
+                int thread,
+                GithubStore store) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException;
+    }
+
+    // The local adapter is used only by synthetic tests.
     static TaskQueue.@Nullable Claim claim(GithubConfig config,
             GithubApi api,
             Clock clock,
@@ -82,6 +135,19 @@ final class GithubCli {
             String digest,
             TaskQueue queue,
             String owner) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+        return claim(config, api, clock, repository, thread, digest, queue, owner, (selected, number, store) -> {
+        });
+    }
+
+    private static TaskQueue.@Nullable Claim claim(GithubConfig config,
+            GithubApi api,
+            Clock clock,
+            String repository,
+            int thread,
+            String digest,
+            TaskQueue queue,
+            String owner,
+            ScopeCheck scope) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
         // The isolated worker must already hold its worker lock. Release the intake lock before running Pi.
         var lock = queue.lockGithub();
         try (lock) {
@@ -89,7 +155,11 @@ final class GithubCli {
             var intake = new GithubIntake(config, api, store, clock);
             var selected = find(intake, repository);
             var batch = intake.refresh(selected, thread);
-            return batch == null || !batch.digest().equals(digest) ? null : store.handoff(batch, owner, clock.instant());
+            if (batch == null || !batch.digest().equals(digest)) {
+                return null;
+            }
+            scope.check(selected, thread, store);
+            return store.handoff(batch, owner, clock.instant());
         }
     }
 
@@ -210,7 +280,7 @@ final class GithubCli {
         if (e instanceof GithubApi.ApiException failure) {
             err.println("pi-bridge: GitHub request failed (HTTP " + failure.statusCode() + "); no dispatch on API uncertainty");
         } else {
-            err.println("pi-bridge: GitHub intake or queue operation failed; check the host gh login and repository access");
+            err.println("pi-bridge: GitHub operation failed; check the host login, repository scope and reviewed base");
         }
     }
 }

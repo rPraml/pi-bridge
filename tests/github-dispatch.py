@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Exercise the full supervised CLI in real Docker without GitHub or model credentials."""
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+from urllib.parse import parse_qs, urlsplit
+
+ROOT = Path(__file__).resolve().parent
+FIXTURE = runpy.run_path(str(ROOT / "native-smoke.py"))
+REPO = FIXTURE["REPO"]
+ID = "/repositories/50"
+GIT = '''#!/usr/bin/python3
+import os, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+root = Path(__file__).parent
+remote = root / 'remote.git'
+assert os.environ['GIT_CONFIG_GLOBAL'] == '/dev/null'
+assert os.environ['GIT_ALLOW_PROTOCOL'] == 'https'
+assert 'GH_TOKEN' not in os.environ and 'SSH_AUTH_SOCK' not in os.environ
+url = 'https://github.com/fixture/demo.git'
+if url in args:
+    assert '-c' in args and any(a.startswith('credential.https://github.com.helper=!') for a in args)
+    assert 'http.followRedirects=false' in args
+    args[args.index(url)] = str(remote)
+    os.environ['GIT_ALLOW_PROTOCOL'] = 'file'
+    if 'push' in args:
+        ref = args[-1].split(':')[1]
+        assert args[-1].startswith('refs/heads/dispatch:refs/heads/pi-bridge/task-')
+        assert '--force' not in args and '--no-follow-tags' in args
+        with (root / 'pushes').open('a') as log:
+            print(ref, file=log)
+        fault = (root / 'git-fault').read_text()
+        if fault == 'race':
+            subprocess.run(['/usr/bin/git', '--git-dir=' + str(remote), 'update-ref', ref, 'refs/heads/main'], check=True)
+        if fault == 'lost':
+            subprocess.run(['/usr/bin/git', *args], check=True)
+            sys.exit(1)
+else:
+    assert 'fetch' not in args and 'push' not in args
+os.execv('/usr/bin/git', ['/usr/bin/git', *args])
+'''
+
+
+def command(*args, **kwargs):
+    return subprocess.run(args, text=True, capture_output=True, timeout=30, **kwargs)
+
+
+def git(*args, cwd=None):
+    result = command("/usr/bin/git", *args, cwd=cwd)
+    assert result.returncode == 0, (args, result.stderr)
+    return result.stdout.strip()
+
+
+class Routes(BaseHTTPRequestHandler):
+    log_message = FIXTURE["Routes"].log_message
+    reply = FIXTURE["Routes"].reply
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        if path.startswith(ID + "/git/ref/heads/"):
+            branch = "refs/" + path.removeprefix(ID + "/git/ref/")
+            ref = command("/usr/bin/git", f"--git-dir={self.server.remote}", "rev-parse", "--verify", branch)
+            if ref.returncode == 0:
+                self.reply({"ref": branch, "object": {"type": "commit", "sha": ref.stdout.strip()}})
+                return
+        if path == ID + "/pulls":
+            query = parse_qs(urlsplit(self.path).query)
+            assert query["state"] == ["all"] and query["head"][0].startswith("fixture:pi-bridge/task-")
+            self.reply([pull for pull in self.server.pulls if "fixture:" + pull["head"]["ref"] == query["head"][0]])
+        elif path == ID + "/issues/7/comments":
+            self.reply(self.server.notices)
+        elif path in self.server.routes:
+            self.reply(self.server.routes[path])
+        else:
+            self.reply({"message": "synthetic missing ref or route"}, 404)
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.posts.append((self.path, data))
+        if self.path == ID + "/pulls":
+            assert data["draft"] and data["base"] == "main"
+            assert data["head"].startswith("pi-bridge/task-") and "Refs #7" in data["body"]
+            assert "fixture-ok" not in data["body"] and len(data["body"]) < 200
+            pull = {"number": len(self.server.pulls) + 10, "draft": True}
+            assert not any(p["head"]["ref"] == data["head"] for p in self.server.pulls)
+            for key, branch in (("head", data["head"]), ("base", "main")):
+                pull[key] = {"repo": {"id": 50}, "ref": branch,
+                             "sha": git(f"--git-dir={self.server.remote}", "rev-parse", "refs/heads/" + branch)}
+            self.server.pulls.append(pull)
+            self.reply({"message": "synthetic response lost"}, 502) if self.server.lose_pull else self.reply(pull, 201)
+        elif self.path == ID + "/issues/7/comments":
+            assert "https://github.com/fixture/demo/pull/" in data["body"] and len(data["body"]) < 200
+            notice = {"id": 300 + len(self.server.notices), "user": FIXTURE["OBSERVER"], **data}
+            self.server.notices.append(notice)
+            self.reply(notice, 201)
+        else:
+            assert self.path.endswith("/reactions") and data["content"] in ("eyes", "rocket", "hooray", "confused")
+            self.reply({}, 201)
+
+
+def smoke(work, server, image, bridge, synthetic):
+    os.umask(0o077)
+    repo = work / "seed"
+    git("init", "-b", "main", str(repo))
+    (repo / "result.txt").write_text("base\n")
+    verify = repo / "verify.sh"
+    verify.write_text('''#!/bin/sh
+set -eu
+test "$(cat result.txt)" = changed
+test -f binary.dat
+test ! -e /dispatch.patch
+test ! -e /dispatch-auth.json
+test ! -e /pi-agent/auth.json
+test ! -e /run/docker.sock
+test "$(ls /sys/class/net)" = lo
+case "$1" in
+  ok) ;;
+  fail) exit 7 ;;
+  block) sleep 60 ;;
+  *) exit 8 ;;
+esac
+''')
+    verify.chmod(0o700)
+    git("add", ".", cwd=repo)
+    git("-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid", "commit", "-m", "base", cwd=repo)
+    base = git("rev-parse", "HEAD", cwd=repo)
+    server.remote = work / "remote.git"
+    git("clone", "--bare", repo, server.remote)
+    fake = work / "fake-gh.py"
+    shutil.copyfile(ROOT / fake.name, fake)
+    fake.chmod(0o700)
+    fake.with_suffix(".url").write_text(f"http://127.0.0.1:{server.server_port}")
+    fake_git = work / "fixture-git"
+    fake_git.write_text(GIT)
+    fake_git.chmod(0o700)
+    fault = work / "git-fault"
+    fault.write_text("")
+    pushes = work / "pushes"
+    pushes.touch()
+    auth = work / "auth.json"
+    credentials = '{"fixture":{"type":"api_key","key":"synthetic-github"}}'
+    auth.write_text(credentials)
+    auth.chmod(0o600)
+    config = work / "intake.yaml"
+    config.write_text('github:\n  fixture:\n    repositories: [fixture/demo]\n    authorization: {users: [alice]}\n    debounce: 0s\n')
+    env = dict(os.environ, PI_BRIDGE_GH=str(fake), PI_BRIDGE_GIT=str(fake_git), PI_BRIDGE_GITHUB_AUTH_FILE=str(auth),
+               PI_BRIDGE_DOCKER_NETWORK="none", GH_TOKEN="synthetic", GH_CONFIG_DIR=str(work / "not-accessed"),
+               SSH_AUTH_SOCK=str(work / "not-an-agent"))
+    docker = "docker"
+    if synthetic:
+        fixture = work / "fake-docker.py"
+        shutil.copyfile(ROOT / "docker" / fixture.name, fixture)
+        fixture.chmod(0o700)
+        docker = str(fixture)
+        env.update(PI_BRIDGE_TEST_DOCKER=docker, PI_BRIDGE_DOCKER_SOCKET=str(work / "docker.sock"))
+    for key in ("PI_BRIDGE_DOCKER_SSH_KEY", "PI_BRIDGE_DOCKER_KNOWN_HOSTS", "PI_BRIDGE_DOCKER_AUTH_FILE", "PI_BRIDGE_GITHUB_ACCEPT_RISK"):
+        env.pop(key, None)
+    queue = work / "queue"
+
+    def call(*args, expected=0, prompt=None):
+        proc = subprocess.run([*bridge, *args], env=env, input=prompt, text=True, capture_output=True, timeout=85)
+        if proc.returncode != expected and proc.stdout and args[:2] == ("github", "run"):
+            task = json.loads(proc.stdout).get("task")
+            if task:
+                raise AssertionError((args, proc.returncode, proc.stderr, status(task)))
+        assert proc.returncode == expected, (args, proc.returncode, proc.stdout, proc.stderr)
+        return json.loads(proc.stdout) if proc.stdout else None
+
+    def setup(text):
+        number = next(comments)
+        item = FIXTURE["comment"](number, FIXTURE["ALICE"], text, FIXTURE["timestamp"](60 + number))
+        server.routes.update({REPO + "/issues/7/comments": [item], REPO + "/issues/comments/" + str(number): item})
+        return call("github", "preview", config, queue, "fixture/demo", "7")["digest"]
+
+    def run_args(digest, check="ok", pinned=base):
+        return ("github", "run", config, queue, "fixture/demo", "7", digest, pinned, image, "30",
+                json.dumps(["./verify.sh", check]))
+
+    def status(task):
+        return call("status", queue, task)
+
+    def reconcile(task):
+        before = (len(server.posts), pushes.read_text())
+        verdict = call("github", "reconcile", config, queue, task)
+        assert before == (len(server.posts), pushes.read_text())  # GET only, even after an uncertain result
+        return verdict
+
+    thread = FIXTURE["THREAD"]
+    server.routes = {"/user": FIXTURE["OBSERVER"], "/users/alice": FIXTURE["ALICE"],
+                     REPO: {"id": 50, "full_name": "fixture/demo", "default_branch": "main", "permissions": {"push": True}},
+                     REPO + "/issues/7": thread, ID + "/issues/7": thread}
+    server.posts, server.pulls, server.notices = [], [], []
+    server.lose_pull = False
+    comments = iter(range(21, 100))
+    call("github", "poll", config, queue, "--once")
+    backlog = call("submit", queue, "ordinary-task", prompt="Do not consume the local backlog.")["id"]
+    digest = setup("approved")
+    call(*run_args(digest), expected=1)  # disabled by default even when every other argument is valid
+    env["PI_BRIDGE_GITHUB_ACCEPT_RISK"] = "owner-approved"
+    call(*run_args("0" * 64), expected=1)
+    call(*run_args(digest)[:-1], "echo not argv", expected=2)
+    call(*run_args(digest)[:-1], '["./verify.sh","\\u0000"]', expected=2)
+    call(*run_args(digest, pinned="0" * 40), expected=1)
+    stale = digest
+    digest = setup("approved revision changed")
+    call(*run_args(stale), expected=1)
+    assert len(call("list", queue)) == 1 and not pushes.read_text() and not server.posts
+    ok = call(*run_args(digest))
+    assert ok["pullRequest"].endswith("/pull/10") and ok["threadNotified"]
+    assert status(backlog)["task"]["state"] == "QUEUED"
+    assert status(ok["task"])["result"] == ok
+    observed = reconcile(ok["task"])
+    assert observed["branchPresent"] and observed["threadNotified"] and observed["pullBaseMatchesReviewedCommit"]
+    def remote(*args):
+        return git(f"--git-dir={server.remote}", *args)
+    assert remote("rev-parse", "main") == base and remote("rev-parse", ok["commit"] + "^") == base
+    assert remote("show", ok["branch"] + ":result.txt") == "changed"
+    assert subprocess.check_output(["/usr/bin/git", f"--git-dir={server.remote}", "show", ok["branch"] + ":binary.dat"]) == bytes([0, 1, 200, 255])
+    call(*run_args(digest), expected=1)  # same revision cannot replay
+
+    for comment, check, reason in (("reject symlink", "ok", "GITHUB_PATCH"), ("reject workflow", "ok", "GITHUB_PATCH"),
+                                    ("verifier must fail", "fail", "GITHUB_TEST")):
+        failed = call(*run_args(setup(comment), check), expected=1)
+        assert failed["state"] == "FAILED" and status(failed["task"])["audit"][-1]["reason"] == reason
+        call("github", "reconcile", config, queue, failed["task"], expected=1)
+    assert len(pushes.read_text().splitlines()) == 1 and len(server.pulls) == 1 and len(server.notices) == 1
+
+    cancel = subprocess.Popen([*bridge, *run_args(setup("cancel in test"), "block")], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        until = time.monotonic() + 25
+        while time.monotonic() < until:
+            with sqlite3.connect(queue / "queue.sqlite") as db:
+                scope = db.execute("SELECT scope FROM docker_worker").fetchone()[0]
+            running = command(docker, "ps", "--filter", f"label=dev.praml.pi-bridge.queue={scope}", "--format", "{{.Names}}").stdout.strip()
+            if running.endswith("-test"):
+                task = running.removeprefix(f"pibridge-{scope}-").removesuffix("-test")
+                assert call("cancel", queue, task)["state"] == "CANCEL_REQUESTED"
+                break
+            assert cancel.poll() is None
+            time.sleep(.1)
+        else:
+            raise AssertionError("no verification container started")
+        out, err = cancel.communicate(timeout=20)
+        assert cancel.returncode == 1 and json.loads(out)["state"] == "CANCELLED", (out, err)
+        assert len(pushes.read_text().splitlines()) == 1
+    finally:
+        if cancel.poll() is None:
+            cancel.terminate()
+            cancel.wait(timeout=25)
+
+    fault.write_text("race")
+    collision = call(*run_args(setup("branch collision")), expected=1)
+    assert remote("rev-parse", "refs/heads/pi-bridge/task-" + collision["task"]) == base
+    call("github", "reconcile", config, queue, collision["task"], expected=1)
+    fault.write_text("lost")
+    lost_push = call(*run_args(setup("lose push response")), expected=1)
+    observed = reconcile(lost_push["task"])
+    assert observed["branchPresent"] and "pullRequest" not in observed
+    fault.write_text("")
+    server.lose_pull = True
+    lost_pull = call(*run_args(setup("lose pull response")), expected=1)
+    observed = reconcile(lost_pull["task"])
+    assert observed["branchPresent"] and observed["pullRequest"].endswith("/pull/11") and not observed["threadNotified"]
+    assert len(server.notices) == 1 and len(server.pulls) == 2 and len(pushes.read_text().splitlines()) == 4
+    assert remote("rev-parse", "main") == base
+    assert auth.read_text() == credentials
+    args = ("--filter", f"label=dev.praml.pi-bridge.queue={scope}")
+    assert not command(docker, "ps", "-aq", *args, check=True).stdout.strip()
+    assert not command(docker, "volume", "ls", "-q", "--filter", f"name=pibridge-cache-{scope}", check=True).stdout.strip()
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="pi-bridge-dispatch-test-") as temp, ThreadingHTTPServer(("127.0.0.1", 0), Routes) as server:
+        service = Thread(target=server.serve_forever, daemon=True)
+        service.start()
+        image = sys.argv[1]
+        try:
+            with socket.socket(socket.AF_UNIX) as fixture_socket:
+                synthetic = image == "--synthetic-docker"
+                if synthetic:
+                    fixture_socket.bind(str(Path(temp) / "docker.sock"))
+                smoke(Path(temp), server, "synthetic:local" if synthetic else image, sys.argv[2:], synthetic)
+        finally:
+            server.shutdown()
+    print("GitHub dispatch passed: exact approval/base, isolated coding and tests, restricted publication, cancellation and reconciliation")

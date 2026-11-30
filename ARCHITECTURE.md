@@ -24,10 +24,16 @@ Pi adapter launches a fixed executable with argument array via ProcessBuilder, u
 
 - A standalone CLI poller invokes fixed `gh api` arguments on the host. Each section is its own user/team authorization union. Repository, team, observer and user bindings use numeric IDs. Current membership is checked with the host login's visibility of the team's organization. Only comments are instruction sources. Reaction approval is timestamp- and snapshot-bound; status reactions are not authority.
 - Schema v3 adds the source ledger, repository baselines, per-thread deadlines, authorization audit, and a GitHub origin marker. Polling observes and persists but never queues executable work. A separate lock serializes GitHub observations and fresh supervised revalidation; it is released before execution so polling can collect the next batch during the run.
-- The exact-digest gate and atomic queue claim are tested with synthetic Pi but not exposed as execution commands. Local retries and ordinary workers cannot bypass the gate. Host credential isolation is required for real external dispatch; see [Docker proposal and operational limits](GITHUB.md).
+- Local retries and ordinary workers cannot bypass the exact-digest gate or claim GitHub work.
+
+### Supervised GitHub coding dispatch (issue #11)
+
+- One foreground invocation holds the normal worker lock through the attempt. It binds/reconciles the daemon, uses the intake lock for fresh authorization, verifies the reviewed default-branch SHA, and claims one batch atomically. No poll-to-queue or automatic dispatch path.
+- Trusted host Git uses a bare shallow snapshot and clean configuration. Coding on tmpfs exports one bounded patch; the Docker container is removed before the host constructs a commit in a private index. A second disposable container starts from that commit with network disabled and no credential mounts. It runs only the local operator's selected argv and is removed before publishing.
+- Schema v4 stores the publication intent and expected commit in the cancellation transaction boundary. After the fence, host Git creates only the task ref without force; host `gh` opens a draft PR by repository ID and posts bounded status. Remote writes are not a transaction. Read-only reconciliation uses the stored intent to inspect partial or uncertain effects without replay. See [setup and limits](GITHUB.md) and [security](SECURITY.md).
 
 ### Future integrations
 
-Worktrees are for Git isolation only. Controlled Git/PR writes and stronger execution isolation remain future work.
+Worktrees are for Git isolation only. Stronger execution isolation and brokered model authorization remain future work.
 
 Future MCP tools: submit, status, events, steer, cancel; approval separate from submission and restricted to authorized owner. No arbitrary shell or path parameter. Cloudflare ingress only after security review. No automatic merge/deploy.
