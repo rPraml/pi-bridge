@@ -1,7 +1,7 @@
 # pi-bridge
 A self-hosted Java orchestration service for the Pi coding agent. GitHub issues and MCP clients share one controlled task queue. Security and human approval are core requirements.
 
-Status: **0.0.2 development — local RPC and durable prompt queue**. Java 25, a Spring Boot 4 Maven build and executable JAR, and no application context or server. Licensed under [Apache-2.0](LICENSE).
+Status: **development — local RPC, durable prompt queue and opt-in Docker worker**. Java 25, a Spring Boot 4 Maven build and executable JAR, and no application context or server. Licensed under [Apache-2.0](LICENSE).
 
 ## Build and run
 
@@ -55,12 +55,66 @@ bridge worker run "$q" /absolute/path/to/pi 30 1
 - Use a dedicated absolute directory on a **local filesystem with SQLite and OS file locking** (not NFS, SMB, or a shared/aliased directory). The bridge creates the final directory at `0700` and files at `0600`, and rejects symbolic links, hard-linked queue files, and incompatible permissions. Keep the path and files stable; do not edit, remove, replace, or alias `worker.lock` or the SQLite files while any bridge process uses them. Ensure the parent is trusted and cannot be renamed or tampered with by other users. This is not an authorization boundary against the same OS identity.
 - Prompts, keys, results and audit history are retained in **local plaintext**, including SQLite journals/backups. Do not submit secrets, use secret keys, or send results or the queue to shared logging. There is no automatic expiry, purge or secure deletion. The DB retains at most 1,000 tasks total (including terminal tasks) and up to 256 KiB of serialized result per task. To start another queue, stop every client/worker and use a new private directory; archive or remove old data offline per local policy. Idempotency does not carry over to a new DB.
 
+## Docker worker (supervised, opt-in)
+
+Use this mode for **trusted, locally approved tasks** that need coding tools. The bridge and SQLite stay on the Linux host. This adds no service, scheduler, external submissions or automatic Git writes by the bridge. Keep using `worker run` for the original local, tools-disabled mode; use a **separate queue** for Docker.
+
+### Installation and configuration
+
+Run under the dedicated Linux account that already owns the Pi and Git credentials. Use a trusted, local Linux Docker Engine with cgroup CPU, memory, swap and PID limits, and the Docker CLI at `/usr/bin/docker`. Use a dedicated daemon/host where possible. A rootless daemon is preferable in general, but this direct-bind implementation requires a daemon **without rootless or user-namespace remapping**: a non-root UID in rootless Docker maps to a subordinate host UID, which cannot use the existing private files. It does not fall back to container root, relax file permissions, or copy/write back secrets. Access to a rootful Docker socket is root-equivalent on the host; provision it only after owner review. The socket is never mounted into the worker.
+
+Build locally as the dedicated user (use a trusted build and image; review base images and the Pi npm dependency on updates):
+
+```sh
+docker build --build-arg WORKER_UID="$(id -u)" --build-arg WORKER_GID="$(id -g)" \
+  -t pi-bridge-worker:local worker
+```
+
+The image contains Pi 1.7.0, Node.js 24, Git/OpenSSH, Temurin 25 and Maven 3.10. The bridge uses the local image ID resolved at startup and never pulls at task launch. The image UID must be non-root and match the owner of the credential files. Set only the paths you intend to share:
+
+| Option | Meaning |
+| --- | --- |
+| `PI_BRIDGE_DOCKER_SOCKET` | Local Unix socket, default `/run/docker.sock`. Must stay stable throughout work and recovery. Docker contexts and host Docker settings are not inherited. |
+| `PI_BRIDGE_DOCKER_AUTH_FILE` | Required: existing private `auth.json`, ordinarily `$HOME/.pi/agent/auth.json`, mode `0600`. Mounted read/write so Pi can persist refreshes in place. |
+| `PI_BRIDGE_DOCKER_SSH_KEY` and `PI_BRIDGE_DOCKER_KNOWN_HOSTS` | Optional pair: existing dedicated SSH private key (mode `0400` or `0600`) and trusted host keys. Mounted read-only. Requires a key usable without a prompt or agent. No `gh`, SSH agent, personal key, SSH config, Git credential helper or HTTPS token is shared. |
+| `PI_BRIDGE_DOCKER_MODEL` | Optional built-in Pi model selector, e.g. `provider/model`; does not mount host settings or custom model definitions. |
+| `PI_BRIDGE_DOCKER_NETWORK` | `bridge` (default, permits outbound access) or `none` (loopback only; external models/Git will not work). No ports are published. |
+
+Credential paths must be absolute, canonical regular files, without symlinks or extra hard links, in trusted host directories. Keep them and their parent directories stable while the worker is running. Host Pi and any other worker must not use the same auth file concurrently: Pi's temporary lock directory lives in the container, not alongside the host file. The Docker worker runs one attempt at a time. Do not refresh, replace or edit the file from the host while it is mounted. Before using it as host Pi configuration again, validate or restore it from a trusted source: Pi supports command-valued credentials (see [security](SECURITY.md#docker-trust-boundary)).
+
+```sh
+export PI_BRIDGE_DOCKER_AUTH_FILE="$HOME/.pi/agent/auth.json"
+# Only if this existing key is approved for every task in the queue:
+export PI_BRIDGE_DOCKER_SSH_KEY="$HOME/.ssh/id_ed25519"
+export PI_BRIDGE_DOCKER_KNOWN_HOSTS="$HOME/.ssh/known_hosts"
+
+q="$HOME/pi-bridge-docker-queue"
+bridge() { java --enable-native-access=ALL-UNNAMED -jar target/pi-bridge-0.0.2-SNAPSHOT.jar "$@"; }
+printf '%s\n' 'Explain what is in the current working directory.' | bridge submit "$q" supervised-example
+bridge worker docker "$q" pi-bridge-worker:local 60
+```
+
+The job starts with an empty, disposable `/workspace` and home. No checkout or host repository is mounted. Approved tasks can clone into the workspace using the allowed identity; Git write access depends on that identity's server-side permissions. Set repository permissions narrowly **before running tasks**. The bridge does not authorize repository URLs or prevent Git operations that the supplied identity is allowed to perform; branch protection and peripheral network access are enforced outside the bridge. Workspaces are discarded, not exported. A per-queue Docker volume persists Maven and npm cache data only by convention: code can write arbitrary files there. Do not share that queue/cache across trust scopes, and do not place secrets in it.
+
+### Limits and recovery
+
+Each container uses a private PID namespace, init, a read-only image, no extra capabilities, no new privileges, the daemon's normal security profiles, 2 CPUs, 2 GiB RAM with no additional swap, 128 PIDs and bounded tmpfs (512 MiB workspace, 128 MiB temp, 64 MiB home, 16 MiB Pi runtime, 32 MiB shared memory). Docker logging is disabled; RPC retains the normal output limits. Docker cache volumes have no application-level disk quota; bound and monitor the daemon's data filesystem separately. Docker control commands have a four-second deadline per call; the engine or a stalled OS call can still delay cleanup. Startup errors identify the failed check or Docker command without printing credential paths, values, or raw Docker output. Network bridge is **not** an outbound allowlist. Use host firewall/egress policy as needed; never expose Docker's API over TCP to workers.
+
+- Use the usual `status` and `cancel` commands. Running cancellation, timeout and normal shutdown remove the container (including children) before settling the attempt. Failed removal stops the worker instead of consuming more of the backlog.
+- The first Docker worker invocation binds the queue to its canonical socket and engine ID. Restart with the **same queue and daemon**. Under the queue lock the worker removes all containers with that queue's unique label, then marks abandoned attempts `INTERRUPTED` without replaying them. The local worker is refused for a Docker-bound queue. Keep SQLite and its lock on the host; do not clone/restore the queue while either copy might be used.
+- After a hard kill, a running container may survive until recovery. If Docker is unavailable, no new task can start; restore the original daemon and restart the worker. If permanently retiring or repairing a queue, stop its worker and confirm removal on the old daemon first. The `scope` in the private `docker_worker` table identifies the exact `dev.praml.pi-bridge.queue=<scope>` label and `pibridge-cache-<scope>` volume. Check only resources in that scope. Remove the volume manually when the queue is offline and you no longer need its cache. Check for external effects and stale credentials before retrying.
+- A task with shell access can read the mounted secrets, modify Pi auth, exfiltrate over the network or poison the cache. Read-only does not mean non-disclosable. Do **not** use this mode for untrusted issues, arbitrary code, personal or broader-than-approved credentials, or unattended operation. See [security](SECURITY.md) for trust boundaries.
+
+### Test on a disposable Docker daemon
+
+After `mvn -B -ntp clean verify`, run `bash tests/docker-worker.sh` (requires Docker access, `jq`, `python3`, and `ssh-keygen`). The suite builds the actual worker, probes real Pi RPC startup without a model call, and uses generated SSH keys, a synthetic refresh through Pi's auth storage, and a local test SSH server. It exercises mount and network boundaries, denied repo/key/host cases, cache/workspace lifetimes, resource flags, cancellation, deadline and hard-kill recovery. It does not use real provider or GitHub credentials or publish an image.
+
 ## Protocol and limits
 
 Verified against installed `pi --version` **1.7.0** using its CLI help, bundled `docs/rpc.md`, `docs/rpc-commands.md`, `docs/json.md` and `dist/modes/rpc/rpc-mode.js`. An owner-approved smoke test ran the installed Pi against a loopback streaming model stub with a dummy key and a temporary profile. It checked state and prompt responses, event settlement, graceful exit, and process and workspace cleanup after a timeout. No external model provider or production credentials were used. `get_state` and `prompt` use LF-terminated UTF-8 JSON objects and string request IDs. The bridge checks both the response ID and command; events can arrive before responses. A prompt acknowledged as `started` waits for `agent_settled`, not `agent_end`. Final text comes from `message_end`. `queued` is rejected because this CLI starts a fresh session for each invocation. Other progress records are drained but not retained or displayed.
 
 - Up to 16 KiB of prompt input, 8 pending requests internally, 256 KiB per stdout record, 8 MiB total stdout and 1 MiB total stderr per child. Child stderr is drained and discarded; its contents, raw RPC errors and unrelated response data are not logged.
 - The RPC deadline defaults to 30 seconds (range 1–300), starting after process launch. It covers pipe I/O, responses, settlement and normal shutdown, not reading CLI stdin or OS cleanup. Successful exchanges close Pi's stdin and allow at most one second for orderly exit within the deadline. Interrupts (including normal JVM shutdown on Ctrl-C/SIGTERM) and failures trigger bounded, best-effort termination of Pi and observed descendants. This is not resumable and does not use RPC `abort` or drain queued work.
-- This is **not a sandbox**. The child runs under the caller's OS identity. Filesystem and network access are not contained, and detached or racing descendants may escape cleanup. Process handles still reporting observed descendants alive after the bounded wait are reported by PID on stderr; this is not complete process-tree detection. The RPC and cleanup deadlines cannot bound a stalled OS call. Do not use untrusted executables, profiles or external issue text. No GitHub integration, MCP, or production exposure is included.
+- Direct RPC and `worker run` are **not a sandbox**. Their child runs under the caller's OS identity. Filesystem and network access are not contained, and detached or racing descendants may escape cleanup. Process handles still reporting observed descendants alive after the bounded wait are reported by PID on stderr; this is not complete process-tree detection. The RPC and cleanup deadlines cannot bound a stalled OS call. Do not use untrusted executables, profiles or external issue text. No GitHub integration, MCP, or production exposure is included.
 
 See [architecture](ARCHITECTURE.md), [security](SECURITY.md), [roadmap](ROADMAP.md) and [agent instructions](AGENTS.md). Independent of Sortghost; initially private.

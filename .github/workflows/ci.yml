@@ -28,6 +28,8 @@ jobs:
           cache: maven
           overwrite-settings: false
       - run: mvn -B -ntp clean verify
+      - name: Docker worker isolation (synthetic credentials)
+        run: timeout 8m bash tests/docker-worker.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() }}
         with:

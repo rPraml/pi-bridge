@@ -25,7 +25,7 @@ final class TaskQueue {
     static final int TASK_LIMIT = 1_000;
     static final int PAGE_SIZE = 100;
     static final int RESULT_LIMIT = 256 * 1024;
-    private static final int SCHEMA_VERSION = 1;
+    private static final int SCHEMA_VERSION = 2;
     private static final String COLUMNS = "id, retry_of, state, created_at, updated_at";
 
     enum State {
@@ -69,7 +69,8 @@ final class TaskQueue {
         enum Kind {
             UNKNOWN_TASK("unknown task"), KEY_CONFLICT("idempotency key already used for a different submission"), // Identity
             QUEUE_FULL("task storage limit reached"), NOT_RETRYABLE("only failed, cancelled or interrupted tasks are retryable"), // Limits
-            WORKER_LOCKED("another worker owns this queue"), SCHEMA("unsupported queue schema version");
+            WORKER_LOCKED("another worker owns this queue"), SCHEMA("unsupported queue schema version"), // Startup
+            WORKER_MODE("this queue requires Docker recovery on its original daemon and socket");
 
             final String diagnostic;
 
@@ -134,12 +135,49 @@ final class TaskQueue {
                             ) STRICT
                             """);
                     sql.executeUpdate("CREATE INDEX audit_task ON audit(task_id, event_id)");
-                    sql.executeUpdate("PRAGMA user_version = 1");
+                }
+                if (version <= 1 && version >= 0) {
+                    sql.executeUpdate("""
+                            CREATE TABLE docker_worker (
+                                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                                daemon TEXT NOT NULL,
+                                socket TEXT NOT NULL,
+                                scope TEXT NOT NULL
+                            ) STRICT
+                            """);
+                    sql.executeUpdate("PRAGMA user_version = 2");
                 } else if (version != SCHEMA_VERSION) {
                     throw Refusal.Kind.SCHEMA.error();
                 }
             }
             return null;
+        });
+    }
+
+    record DockerEndpoint(String daemon, String socket) {
+    }
+
+    // Called only under the existing worker lock, before any launch or state recovery.
+    @Nullable UUID dockerScope(@Nullable DockerEndpoint endpoint) throws SQLException, Refusal {
+        return transaction(true, connection -> {
+            String select = "SELECT daemon, socket, scope FROM docker_worker";
+            try (var query = connection.createStatement(); var rows = query.executeQuery(select)) {
+                if (rows.next()) {
+                    if (!new DockerEndpoint(rows.getString(1), rows.getString(2)).equals(endpoint)) {
+                        throw Refusal.Kind.WORKER_MODE.error();
+                    }
+                    return UUID.fromString(rows.getString(3));
+                }
+            }
+            if (endpoint == null) {
+                return null;
+            }
+            UUID scope = UUID.randomUUID();
+            String bind = "INSERT INTO docker_worker VALUES (1, ?, ?, ?)";
+            try (var insert = sql(connection, bind, endpoint.daemon, endpoint.socket, scope.toString())) {
+                insert.executeUpdate();
+            }
+            return scope;
         });
     }
 

@@ -6,9 +6,11 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
+import org.jspecify.annotations.Nullable;
 
 import static dev.praml.pibridge.RpcFailure.Kind.CLEANUP;
 
@@ -20,13 +22,22 @@ final class LocalWorker {
     private static final Duration STOP_GRACE = Duration.ofSeconds(3);
     private final List<Attempt> active = new ArrayList<>();
     private final String owner = UUID.randomUUID().toString();
-    private final PiExecution execution;
+    private final @Nullable PiExecution execution;
+    private final @Nullable DockerWorker docker;
     private final int concurrency;
     private final PrintStream err;
 
     LocalWorker(PiExecution execution, int concurrency, PrintStream err) {
         this.execution = execution;
+        this.docker = null;
         this.concurrency = concurrency;
+        this.err = err;
+    }
+
+    LocalWorker(DockerWorker docker, PrintStream err) {
+        this.execution = null;
+        this.docker = docker;
+        this.concurrency = 1;
         this.err = err;
     }
 
@@ -34,6 +45,11 @@ final class LocalWorker {
         var lock = database.lockWorker();
         try {
             var queue = new TaskQueue(database);
+            if (docker == null) {
+                queue.dockerScope(null);
+            } else {
+                docker.prepare(queue);
+            }
             queue.recover();
             boolean graceful = false;
             try {
@@ -72,6 +88,9 @@ final class LocalWorker {
                 }
             }
         }
+        if (docker != null && active.isEmpty()) {
+            docker.sweepIfDue();
+        }
         while (active.size() < concurrency) {
             checkInterrupted();
             var claim = queue.claim(owner);
@@ -92,12 +111,16 @@ final class LocalWorker {
         }
     }
 
-    private static void finish(TaskQueue queue,
+    private void finish(TaskQueue queue,
             Attempt attempt,
             boolean stopping) throws SQLException, TaskQueue.Refusal, IOException, InterruptedException {
         try {
             boolean unlaunched = attempt.thread.getState() == Thread.State.NEW;
             var outcome = unlaunched ? TaskQueue.Outcome.failure("CANCELLED", false) : attempt.result.get();
+            if (docker != null && outcome.cleanupFailed()) {
+                err.println("pi-bridge: Docker removal not confirmed; stopping worker for restart recovery");
+                throw new IOException();
+            }
             if (!queue.finish(attempt.claim, outcome, stopping)) {
                 throw new IOException("worker lost its task claim");
             }
@@ -106,18 +129,22 @@ final class LocalWorker {
         }
     }
 
-    private TaskQueue.Outcome execute(String prompt) {
+    private TaskQueue.Outcome execute(TaskQueue.Claim claim) {
         try {
-            return TaskQueue.Outcome.success(execution.run(prompt));
+            var result = docker == null ? Objects.requireNonNull(execution).run(claim.prompt()) : docker.run(claim);
+            return TaskQueue.Outcome.success(result);
         } catch (RpcFailure e) {
             if (e.kind == CLEANUP) {
                 err.println("pi-bridge: " + CLEANUP.diagnostic);
             }
             boolean suppressedCleanup = PiExecution.reportCleanup(e, err);
             return TaskQueue.Outcome.failure(e.kind.name(), e.kind == CLEANUP || suppressedCleanup);
+        } catch (DockerWorker.Failure e) {
+            err.println("pi-bridge: " + e.getMessage());
+            return TaskQueue.Outcome.failure("DOCKER_START", false);
         } catch (IOException | SecurityException e) {
-            err.println("pi-bridge: local workspace setup or cleanup failed");
-            return TaskQueue.Outcome.failure("WORKSPACE", PiExecution.reportCleanup(e, err));
+            err.println(docker == null ? "pi-bridge: local workspace setup or cleanup failed" : "pi-bridge: Docker attempt setup failed");
+            return TaskQueue.Outcome.failure(docker == null ? "WORKSPACE" : "DOCKER_START", PiExecution.reportCleanup(e, err));
         }
     }
 
@@ -125,7 +152,7 @@ final class LocalWorker {
         for (var attempt : active) {
             attempt.interrupt();
         }
-        long deadline = System.nanoTime() + STOP_GRACE.toNanos();
+        long deadline = System.nanoTime() + (docker == null ? STOP_GRACE : DockerWorker.STOP_GRACE).toNanos();
         boolean interrupted = Thread.interrupted();
         try {
             for (var attempt : active) {
@@ -177,7 +204,7 @@ final class LocalWorker {
 
         Attempt(TaskQueue.Claim claim) {
             this.claim = claim;
-            result = new FutureTask<>(() -> execute(claim.prompt()));
+            result = new FutureTask<>(() -> execute(claim));
             thread = Thread.ofVirtual().name("queue-attempt").unstarted(result);
         }
 

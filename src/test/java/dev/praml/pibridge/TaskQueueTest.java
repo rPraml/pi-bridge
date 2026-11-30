@@ -29,6 +29,7 @@ import static dev.praml.pibridge.TaskQueue.Refusal.Kind.QUEUE_FULL;
 import static dev.praml.pibridge.TaskQueue.Refusal.Kind.SCHEMA;
 import static dev.praml.pibridge.TaskQueue.Refusal.Kind.UNKNOWN_TASK;
 import static dev.praml.pibridge.TaskQueue.Refusal.Kind.WORKER_LOCKED;
+import static dev.praml.pibridge.TaskQueue.Refusal.Kind.WORKER_MODE;
 import static dev.praml.pibridge.TaskQueue.State.CANCELLED;
 import static dev.praml.pibridge.TaskQueue.State.CANCEL_REQUESTED;
 import static dev.praml.pibridge.TaskQueue.State.INTERRUPTED;
@@ -58,14 +59,34 @@ class TaskQueueTest {
     @Test
     void migratesAndReopensWithoutDuplicatesAndRejectsNewerSchema() throws Exception {
         assertTrue(Files.size(temp.resolve("queue space ?#%é").resolve(QueueDatabase.DB_NAME)) > 0);
-        assertEquals(1, scalar(database, "PRAGMA user_version"));
+        assertEquals(2, scalar(database, "PRAGMA user_version"));
         var submitted = queue.submit("key", null, "synthetic");
         var reopened = new TaskQueue(new QueueDatabase(temp.resolve("queue space ?#%é")));
         assertEquals(submitted, reopened.status(submitted.id()).task());
         assertEquals(List.of(QUEUED), states(submitted.id()));
-        sql(database, "PRAGMA user_version = 2");
+        sql(database, "PRAGMA user_version = 3");
         assertEquals(SCHEMA, assertThrows(TaskQueue.Refusal.class, () -> new TaskQueue(database)).kind);
-        assertEquals(2, scalar(database, "PRAGMA user_version"));
+        assertEquals(3, scalar(database, "PRAGMA user_version"));
+    }
+
+    @Test
+    void upgradesVersionOneAndPinsDockerRecoveryToDaemonAndSocket() throws Exception {
+        var submitted = queue.submit("v1", null, "synthetic");
+        sql(database, "DROP TABLE docker_worker");
+        sql(database, "PRAGMA user_version = 1");
+
+        var reopened = new TaskQueue(database);
+        assertEquals(submitted, reopened.status(submitted.id()).task());
+        assertNull(reopened.dockerScope(null));
+        var endpoint = new TaskQueue.DockerEndpoint("test-engine", "/run/test.sock");
+        UUID scope = reopened.dockerScope(endpoint);
+        assertTrue(scope != null);
+        assertEquals(scope, new TaskQueue(database).dockerScope(endpoint));
+        assertEquals(WORKER_MODE, assertThrows(TaskQueue.Refusal.class, () -> reopened.dockerScope(null)).kind);
+        var otherEngine = new TaskQueue.DockerEndpoint("other-engine", "/run/test.sock");
+        var otherSocket = new TaskQueue.DockerEndpoint("test-engine", "/run/other.sock");
+        assertEquals(WORKER_MODE, assertThrows(TaskQueue.Refusal.class, () -> reopened.dockerScope(otherEngine)).kind);
+        assertEquals(WORKER_MODE, assertThrows(TaskQueue.Refusal.class, () -> reopened.dockerScope(otherSocket)).kind);
     }
 
     @Test
@@ -78,7 +99,7 @@ class TaskQueueTest {
         var results = together(jobs);
         assertEquals(1, new HashSet<>(results).size());
         var reopened = new QueueDatabase(fresh);
-        assertEquals(1, scalar(reopened, "PRAGMA user_version"));
+        assertEquals(2, scalar(reopened, "PRAGMA user_version"));
         assertEquals(1, scalar(reopened, "SELECT count(*) FROM audit"));
     }
 

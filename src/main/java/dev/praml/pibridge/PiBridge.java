@@ -22,6 +22,7 @@ public final class PiBridge {
                    java -jar pi-bridge-0.0.2-SNAPSHOT.jar status|cancel /absolute/queue-dir task-id
                    java -jar pi-bridge-0.0.2-SNAPSHOT.jar retry /absolute/queue-dir task-id new-idempotency-key
                    java -jar pi-bridge-0.0.2-SNAPSHOT.jar worker run /absolute/queue-dir /absolute/pi [timeout-seconds] [concurrency]
+                   java -jar pi-bridge-0.0.2-SNAPSHOT.jar worker docker /absolute/queue-dir image [timeout-seconds]
             Queue commands use SQLite JNI; use --enable-native-access=ALL-UNNAMED before -jar.""";
 
     private PiBridge() {
@@ -34,7 +35,8 @@ public final class PiBridge {
         Thread hook = new Thread(() -> {
             caller.interrupt();
             try {
-                cleaned.await(6, TimeUnit.SECONDS);
+                boolean docker = args.length > 1 && "worker".equals(args[0]) && "docker".equals(args[1]);
+                cleaned.await(docker ? 18 : 6, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }

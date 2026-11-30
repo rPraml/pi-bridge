@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+umask 077
+if [ "$(id -u)" = 0 ] || [ ! -r /pi-agent/auth.json ] || [ ! -w /pi-agent/auth.json ]; then
+    echo "worker requires a non-root user and a readable/writable Pi auth file" >&2
+    exit 1
+fi
+if [ -e /credentials/git_key ] && { [ ! -r /credentials/git_key ] || [ ! -r /credentials/known_hosts ]; }; then
+    echo "worker cannot read the configured Git SSH files" >&2
+    exit 1
+fi
+exec /usr/local/bin/pi "$@"

@@ -1,0 +1,4 @@
+*
+!fixture.Dockerfile
+!fixture-pi.mjs
+!serve-test-repository
