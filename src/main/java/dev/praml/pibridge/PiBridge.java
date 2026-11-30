@@ -25,8 +25,6 @@ public final class PiBridge {
                    java -jar pi-bridge-0.0.2-SNAPSHOT.jar worker docker /absolute/queue-dir image [timeout-seconds]
                    java -jar pi-bridge-0.0.2-SNAPSHOT.jar github poll config.yaml /absolute/queue-dir [--once]
                    java -jar pi-bridge-0.0.2-SNAPSHOT.jar github preview config.yaml /absolute/queue-dir owner/repo thread
-                   java -jar pi-bridge-0.0.2-SNAPSHOT.jar github run config.yaml /absolute/queue-dir\s
-                       owner/repo thread reviewed-digest /absolute/pi [timeout-seconds]
             Queue commands use SQLite JNI; use --enable-native-access=ALL-UNNAMED before -jar.""";
 
     private PiBridge() {

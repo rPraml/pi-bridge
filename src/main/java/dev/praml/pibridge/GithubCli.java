@@ -25,50 +25,38 @@ final class GithubCli {
 
     static int run(String[] args, Map<String, String> env, PrintStream out, PrintStream err) {
         try {
+            if (args.length > 1 && "run".equals(args[1])) {
+                err.println("pi-bridge: GitHub execution requires an isolated worker; preview only");
+                return 1;
+            }
             require(args.length >= 4);
             String command = args[1];
             switch (command) {
                 case "poll" -> require(args.length == 4 || (args.length == 5 && "--once".equals(args[4])));
                 case "preview" -> require(args.length == 6);
-                case "run" -> require((args.length == 8 || args.length == 9) && args[6].matches("[0-9a-f]{64}"));
                 default -> throw new IllegalArgumentException();
             }
             var config = GithubConfig.load(Path.of(args[2]));
             var database = new QueueDatabase(Path.of(args[3]));
             var clock = Clock.systemUTC();
-            try (var api = new GithubApi(config.appId(), config.privateKey(), clock)) {
-                if ("poll".equals(command)) {
-                    poll(config, database, api, clock, err, args.length == 5);
-                    return 0;
-                }
-                int thread = Integer.parseInt(args[5]);
-                require(thread > 0);
-                String repository = args[4].toLowerCase(Locale.ROOT);
-                if ("preview".equals(command)) {
-                    var lock = database.lockGithub();
-                    try (lock) {
-                        var intake = new GithubIntake(config, api, new GithubStore(new TaskQueue(database)), clock);
-                        var batch = intake.refresh(find(intake, repository), thread);
-                        if (batch == null) {
-                            return notReady(err);
-                        }
-                        // Explicit opt-in; JSON encodes control characters in untrusted text.
-                        out.println(JSON.createObjectNode().put("digest", batch.digest()).put("prompt", batch.prompt()));
-                        return 0;
-                    }
-                }
-                var execution = PiExecution.configure(args[7], env, args.length == 9 ? args[8] : "30");
-                var task = new LocalWorker(execution, 1, err).runGithub(database, (queue, owner) -> {
-                    var lock = database.lockGithub();
-                    try (lock) {
-                        return claim(config, api, clock, repository, thread, args[6], queue, owner);
-                    }
-                });
-                if (task == null) {
+            var api = GithubApi.configure(env, clock);
+            if ("poll".equals(command)) {
+                poll(config, database, api, clock, err, args.length == 5);
+                return 0;
+            }
+            int thread = Integer.parseInt(args[5]);
+            require(thread > 0);
+            String repository = args[4].toLowerCase(Locale.ROOT);
+            var lock = database.lockGithub();
+            try (lock) {
+                var intake = new GithubIntake(config, api, new GithubStore(new TaskQueue(database)), clock);
+                var batch = intake.refresh(find(intake, repository), thread);
+                if (batch == null) {
                     return notReady(err);
                 }
-                out.println(JSON.writeValueAsString(task));
-                return task.state() == TaskQueue.State.SUCCEEDED ? 0 : 1;
+                // Explicit opt-in; JSON encodes control characters in untrusted text.
+                out.println(JSON.createObjectNode().put("digest", batch.digest()).put("prompt", batch.prompt()));
+                return 0;
             }
         } catch (IllegalArgumentException e) {
             err.println("pi-bridge: invalid GitHub configuration or command (see --help)");
@@ -85,6 +73,7 @@ final class GithubCli {
         }
     }
 
+    // Exercised with synthetic Pi; no public command may call this without an isolated adapter.
     static TaskQueue.@Nullable Claim claim(GithubConfig config,
             GithubApi api,
             Clock clock,
@@ -93,11 +82,15 @@ final class GithubCli {
             String digest,
             TaskQueue queue,
             String owner) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
-        var store = new GithubStore(queue);
-        var intake = new GithubIntake(config, api, store, clock);
-        var selected = find(intake, repository);
-        var batch = intake.refresh(selected, thread);
-        return batch == null || !batch.digest().equals(digest) ? null : store.handoff(batch, owner, clock.instant());
+        // The isolated worker must already hold its worker lock. Release the intake lock before running Pi.
+        var lock = queue.lockGithub();
+        try (lock) {
+            var store = new GithubStore(queue);
+            var intake = new GithubIntake(config, api, store, clock);
+            var selected = find(intake, repository);
+            var batch = intake.refresh(selected, thread);
+            return batch == null || !batch.digest().equals(digest) ? null : store.handoff(batch, owner, clock.instant());
+        }
     }
 
     private static GithubIntake.Repository find(GithubIntake intake,
@@ -217,7 +210,7 @@ final class GithubCli {
         if (e instanceof GithubApi.ApiException failure) {
             err.println("pi-bridge: GitHub request failed (HTTP " + failure.statusCode() + "); no dispatch on API uncertainty");
         } else {
-            err.println("pi-bridge: GitHub intake, queue, or supervised run failed");
+            err.println("pi-bridge: GitHub intake or queue operation failed; check the host gh login and repository access");
         }
     }
 }

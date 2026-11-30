@@ -39,6 +39,26 @@ jobs:
             target/site/jacoco/jacoco.xml
           retention-days: 7
 
+  native:
+    name: Linux Native Image build and runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: graalvm/setup-graalvm@60e76998d25690099182b796e99b8804da582d90 # v1.6.10
+        with:
+          distribution: graalvm-community
+          java-version: '25.0.2'
+          cache: maven
+          check-for-updates: false
+      - run: mvn -B -ntp -Pnative clean verify
+      - name: Native SQLite, Pi subprocess and GitHub polling (mock endpoints)
+        run: python3 -B tests/native-smoke.py target/pi-bridge
+      - name: Native Docker worker isolation (synthetic credentials)
+        run: timeout 8m bash tests/docker-worker.sh target/pi-bridge
+
   dependencies:
     name: Dependency vulnerabilities and licenses
     runs-on: ubuntu-24.04

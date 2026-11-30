@@ -37,13 +37,13 @@ final class GithubIntake {
     private static final Duration SCAN_LIMIT = Duration.ofSeconds(30);
     private static final Duration STATUS_LIMIT = Duration.ofSeconds(10);
 
-    record Repository(String section, String configured, GithubConfig.Section policy, long installation, long id, String path) {
+    record Repository(String section, String configured, GithubConfig.Section policy, long id, String path) {
     }
 
-    private record Team(long installation, String path, Map<Long, String> members) {
+    private record Team(String path, Map<Long, String> members) {
     }
 
-    private record Authorization(Set<Long> users, Set<Long> excluded, List<Team> teams, Map<Long, Boolean> checked) {
+    private record Authorization(long observer, Set<Long> users, Set<Long> excluded, List<Team> teams, Map<Long, Boolean> checked) {
     }
 
     private record Scan(Map<Source, Revision> revisions, Map<Source, Approved> approvals) {
@@ -71,8 +71,7 @@ final class GithubIntake {
         var bindings = new HashMap<String, Long>();
         for (var section : config.sections().entrySet()) {
             for (String slug : section.getValue().repositories()) {
-                long installation = api.repositoryInstallation(slug);
-                var info = api.get(installation, "/repos/" + slug);
+                var info = api.get("/repos/" + slug);
                 long id = id(info, "id");
                 String canonical = text(info, "full_name");
                 if (!ids.add(id) || !REPOSITORY.matcher(canonical).matches() || canonical.endsWith("/.") || canonical.endsWith("/..")) {
@@ -80,7 +79,7 @@ final class GithubIntake {
                 }
                 bindings.put("repository:" + slug, id);
                 bindings.put("repository:" + canonical.toLowerCase(Locale.ROOT), id);
-                result.add(new Repository(section.getKey(), slug, section.getValue(), installation, id, "/repos/" + canonical));
+                result.add(new Repository(section.getKey(), slug, section.getValue(), id, "/repos/" + canonical));
             }
         }
         api.checkBudget();
@@ -103,13 +102,15 @@ final class GithubIntake {
         var auth = authorization(repo);
         if (baseline == null) {
             // No historical scan or task on first successful poll. HTTP Date uses GitHub's clock.
-            var time = api.serverTime(repo.installation, repo.path);
+            var time = api.serverTime(repo.path);
+            verifyObserver(auth);
             verifyRepository(repo);
             api.checkBudget();
             store.initialize(repo.id, time);
             return null;
         }
         var scan = scan(repo, auth, baseline, 0, false);
+        verifyObserver(auth);
         verifyRepository(repo);
         api.checkBudget();
         store.observe(repo.id, 0, scan.approvals, clock.instant(), repo.policy.debounce());
@@ -119,7 +120,8 @@ final class GithubIntake {
     private void publishStatus(Repository repo, Scan scan) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
         for (var reaction : store.reactions(repo.id, scan.revisions)) {
             try {
-                api.react(repo.installation, repo.path + reaction.revision().source().path() + "/reactions", reaction.content());
+                String endpoint = "/repositories/" + repo.id + reaction.revision().source().path() + "/reactions";
+                api.react(endpoint, reaction.content());
                 store.reacted(repo.id, reaction);
             } catch (GithubApi.ApiException e) {
                 if (e.rateLimited()) {
@@ -147,6 +149,7 @@ final class GithubIntake {
         }
         var auth = authorization(repo);
         var scan = scan(repo, auth, baseline, thread, true);
+        verifyObserver(auth);
         verifyRepository(repo);
         api.checkBudget();
         var now = clock.instant();
@@ -160,7 +163,7 @@ final class GithubIntake {
     }
 
     private void verifyRepository(Repository repo) throws IOException, InterruptedException {
-        var current = api.get(repo.installation, repo.path);
+        var current = api.get(repo.path);
         if (id(current, "id") != repo.id || !repo.path.equals("/repos/" + text(current, "full_name"))) {
             throw new IOException("GitHub repository changed during observation");
         }
@@ -168,19 +171,16 @@ final class GithubIntake {
 
     private Authorization authorization(Repository repo) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
         var bindings = new HashMap<String, Long>();
-        var users = users(repo, repo.policy.users(), bindings, true);
-        var excluded = users(repo, config.excludedUsers(), bindings, false);
+        long observer = observer();
+        bindings.put("observer:github.com", observer);
+        var users = users(repo.policy.users(), bindings, true);
+        var excluded = users(config.excludedUsers(), bindings, false);
+        excluded.add(observer);
         var teams = new ArrayList<Team>();
-        var installations = new HashMap<String, Long>();
         for (String qualified : repo.policy.teams()) {
             String org = qualified.substring(0, qualified.indexOf('/'));
             String slug = qualified.substring(org.length() + 1);
-            var installation = installations.get(org);
-            if (installation == null) {
-                installation = api.organizationInstallation(org);
-                installations.put(org, installation);
-            }
-            var team = api.get(installation, "/orgs/" + org + "/teams/" + slug);
+            var team = api.get("/orgs/" + org + "/teams/" + slug);
             long teamId = id(team, "id");
             var organization = team.path("organization");
             long orgId = id(organization, "id");
@@ -191,7 +191,7 @@ final class GithubIntake {
             bindings.put("organization:" + org, orgId);
             String path = "/organizations/" + orgId + "/team/" + teamId;
             var members = new HashMap<Long, String>();
-            for (var member : api.pages(installation, path + "/members" + PAGE, "/teams/" + teamId + "/members")) {
+            for (var member : api.pages(path + "/members" + PAGE, "/teams/" + teamId + "/members")) {
                 if (human(member)) {
                     long memberId = id(member, "id");
                     if (members.putIfAbsent(memberId, login(member)) != null) {
@@ -199,22 +199,33 @@ final class GithubIntake {
                     }
                 }
             }
-            teams.add(new Team(installation, path, members));
+            teams.add(new Team(path, members));
         }
         store.bind(bindings);
-        return new Authorization(users, excluded, teams, new HashMap<>());
+        return new Authorization(observer, users, excluded, teams, new HashMap<>());
     }
 
-    private Set<Long> users(Repository repo,
-            Set<String> names,
-            Map<String, Long> bindings,
-            boolean mustBeHuman) throws IOException, InterruptedException {
+    private long observer() throws IOException, InterruptedException {
+        var account = api.get("/user");
+        if (!human(account)) {
+            throw new IOException("gh login is not a GitHub user account");
+        }
+        return id(account, "id");
+    }
+
+    private void verifyObserver(Authorization auth) throws IOException, InterruptedException {
+        if (observer() != auth.observer) {
+            throw new IOException("host gh login changed during observation");
+        }
+    }
+
+    private Set<Long> users(Set<String> names, Map<String, Long> bindings, boolean mustBeHuman) throws IOException, InterruptedException {
         var ids = new HashSet<Long>();
         for (String name : names) {
             if (!mustBeHuman && name.endsWith("[bot]")) {
                 continue; // Bot actor types are already excluded independently of configuration.
             }
-            var user = api.get(repo.installation, "/users/" + name);
+            var user = api.get("/users/" + name);
             if (!name.equalsIgnoreCase(login(user)) || (mustBeHuman && !human(user))) {
                 throw new IOException("unexpected configured GitHub user identity");
             }
@@ -245,11 +256,11 @@ final class GithubIntake {
             if (memberLogin == null) {
                 continue;
             }
-            var membership = api.get(team.installation, team.path + "/memberships/" + memberLogin);
+            var membership = api.get(team.path + "/memberships/" + memberLogin);
             String state = text(membership, "state");
             if ("active".equals(state)) {
                 // The membership resource keys on login, not ID. Verify that login still belongs to this actor.
-                var current = api.get(team.installation, "/users/" + memberLogin);
+                var current = api.get("/users/" + memberLogin);
                 if (id(current, "id") != id || !human(current) || !memberLogin.equalsIgnoreCase(login(current))) {
                     throw new IOException("GitHub team member identity changed");
                 }
@@ -277,7 +288,7 @@ final class GithubIntake {
                 }
             }
         } else {
-            var issue = api.get(repo.installation, repo.path + "/issues/" + thread);
+            var issue = api.get(repo.path + "/issues/" + thread);
             if (integer(issue, "number") != thread) {
                 throw new IOException("unexpected issue number");
             }
@@ -326,14 +337,14 @@ final class GithubIntake {
             // Ensure no candidate text changed while reactions/authorization were being fetched.
             for (var approved : approvals.values()) {
                 var original = approved.revision();
-                var latest = api.get(repo.installation, repo.path + original.source().path());
+                var latest = api.get(repo.path + original.source().path());
                 if (thread(repo, original.source().kind(), latest) != thread || id(latest, "id") != original
                         .source()
                         .id() || !original.equals(revision(original.source(), thread, auth, latest))) {
                     throw new IOException("GitHub comment changed during revalidation; retry preview");
                 }
             }
-            var latest = api.get(repo.installation, repo.path + "/issues/" + thread);
+            var latest = api.get(repo.path + "/issues/" + thread);
             if (integer(latest, "number") != thread || !"open".equals(text(latest, "state")) || !Boolean
                     .valueOf(isPull(latest))
                     .equals(open.get(thread))) {
@@ -378,7 +389,7 @@ final class GithubIntake {
     }
 
     private List<JsonNode> repositoryPages(Repository repo, String path, String query) throws IOException, InterruptedException {
-        return api.pages(repo.installation, repo.path + path + query, "/repositories/" + repo.id + path);
+        return api.pages(repo.path + path + query, "/repositories/" + repo.id + path);
     }
 
     private static @Nullable Revision revision(Source source, int thread, Authorization auth, JsonNode comment) throws IOException {

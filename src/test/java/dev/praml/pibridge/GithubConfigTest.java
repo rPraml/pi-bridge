@@ -21,8 +21,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GithubConfigTest {
     private static final String VALID = """
-            app-id: 123
-            private-key: /synthetic/app.pem
             github:
               'Mixed.Name / 東京':
                 repositories: [Org/Repo, Other/.GitHub]
@@ -44,8 +42,6 @@ class GithubConfigTest {
                     poll-interval: PT0.5S
                     debounce: 0s
                 """);
-        assertEquals(123, config.appId());
-        assertEquals(Path.of("/synthetic/app.pem"), config.privateKey());
         assertEquals(Set.of("bridge", "worker[bot]"), config.excludedUsers());
         assertEquals(Set.of(SECTION, "another section"), config.sections().keySet());
         var firstRepos = List.of("org/repo", "other/.github");
@@ -79,15 +75,9 @@ class GithubConfigTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"", "null", "0", "-1", "1.5", "0x10", "'123'", "9223372036854775808"})
-    void rejectsInvalidAppId(String id) throws IOException {
-        assertInvalid(VALID.replace("app-id: 123", "app-id: " + id));
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"relative.pem", "null", "[]", "\"/SYNTHETIC_SENSITIVE_MARKER\\0\""})
-    void rejectsInvalidPrivateKeyPath(String path) throws IOException {
-        assertInvalid(VALID.replace("/synthetic/app.pem", path));
+    @ValueSource(strings = {"app-id: 123", "private-key: /synthetic/obsolete.pem"})
+    void rejectsRetiredAppCredentialFields(String field) throws IOException {
+        assertInvalid(VALID + field + "\n");
     }
 
     @ParameterizedTest
@@ -115,10 +105,8 @@ class GithubConfigTest {
 
     @Test
     void rejectsMissingFieldsAndWrongShapes() throws IOException {
-        assertInvalid(VALID.replace("app-id: 123\n", ""));
-        assertInvalid(VALID.replace("private-key: /synthetic/app.pem\n", ""));
-        assertInvalid("app-id: 123\nprivate-key: /synthetic/app.pem\n");
-        assertInvalid("app-id: 123\nprivate-key: /synthetic/app.pem\ngithub: []\n");
+        assertInvalid("exclude-users: [bridge]\n");
+        assertInvalid("github: []\n");
         assertInvalid(VALID.replace("    repositories: [Org/Repo, Other/.GitHub]\n", ""));
         assertInvalid(VALID.replace("    authorization:\n      users: [Certain-User, certain-user]\n", ""));
         assertInvalid(VALID + "exclude-users: worker\n");
@@ -129,7 +117,7 @@ class GithubConfigTest {
     void rejectsUnknownAndDuplicateMappingFieldsAtEveryLevel() throws IOException {
         assertInvalid(VALID + MARKER + ": syntax-is-valid\n");
         assertInvalid(VALID + "    " + MARKER + ": syntax-is-valid\n");
-        assertInvalid(VALID + "app-id: 456\n");
+        assertInvalid(VALID + "github: {}\n");
         assertInvalid(VALID + "  'Mixed.Name / 東京': {}\n");
         assertInvalid(VALID + "    'repositories': [org/another]\n");
         assertInvalid(VALID + "      users: [another-user]\n");
@@ -139,12 +127,12 @@ class GithubConfigTest {
     void rejectsUnsafeOrMalformedYamlWithoutParserDiagnostics() throws IOException {
         assertInvalid(VALID + "---\n" + VALID);
         assertInvalid(VALID + "exclude-users: [" + MARKER + "\n");
-        assertInvalid(VALID.replace("/synthetic/app.pem", "!!java.lang.String " + MARKER));
-        assertInvalid(VALID.replace("/synthetic/app.pem", "!custom /synthetic/app.pem"));
+        assertInvalid(VALID.replace("Org/Repo", "!!java.lang.String " + MARKER));
+        assertInvalid(VALID.replace("Org/Repo", "!custom Org/Repo"));
         assertInvalid(VALID + "<<: {exclude-users: [example]}\n");
         assertInvalid(VALID + "? [complex, key]\n: value\n");
         assertInvalid(VALID.replace("Certain-User, certain-user", "&user Certain-User, *user"));
-        assertInvalid(VALID.replace("/synthetic/app.pem", "&p /synthetic/app.pem"));
+        assertInvalid(VALID.replace("Org/Repo", "&repo Org/Repo"));
         assertInvalid(VALID.replace("[Certain-User, certain-user]", "&users [Certain-User]") + "exclude-users: *users\n");
         assertInvalid("github: &recursive {self: *recursive}\n");
         assertInvalid(VALID + "exclude-users: " + "[".repeat(32) + "]".repeat(32));
@@ -153,7 +141,7 @@ class GithubConfigTest {
     @Test
     void enforcesByteLimitAndRejectsBadUtf8() throws IOException {
         String padded = VALID + "#" + "x".repeat(64 * 1024 - 1 - VALID.getBytes(StandardCharsets.UTF_8).length);
-        assertEquals(123, load(padded).appId());
+        assertTrue(load(padded).sections().containsKey(SECTION));
         assertInvalid(padded + "x");
         Path file = Files.write(temp.resolve("bad-utf8.yaml"), new byte[]{(byte) 0xc3, 0x28});
         assertThrows(IllegalArgumentException.class, () -> GithubConfig.load(file));

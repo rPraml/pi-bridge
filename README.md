@@ -1,16 +1,27 @@
 # pi-bridge
 A self-hosted Java orchestration service for the Pi coding agent. GitHub issues and MCP clients share one controlled task queue. Security and human approval are core requirements.
 
-Status: **development — local RPC, durable prompt queue, opt-in Docker worker and supervised GitHub intake**. Java 25, a Spring Boot 4 Maven build and executable JAR, and no application context or server. Licensed under [Apache-2.0](LICENSE).
+Status: **development — local RPC, durable prompt queue, opt-in Docker worker and supervised GitHub intake**. Java 25, a Spring Boot 4 Maven build, executable JAR and Linux GraalVM Native Image, with no application context or server. Licensed under [Apache-2.0](LICENSE).
 
 ## Build and run
 
-Requires a Java 25 JDK and installed Maven 3.9+. The build uses the published [Baseline 0.1.0](https://github.com/rPraml/baseline/releases/tag/v0.1.0) Spring Boot parent from Maven Central. pi-bridge retains its own Spring Boot BOM version. The CLI and subprocess tests target Linux; the tests do not require Pi, a model, or credentials.
+Requires a Java 25 JDK and installed Maven 3.9+. The build uses the published [Baseline 0.1.0](https://github.com/rPraml/baseline/releases/tag/v0.1.0) Spring Boot parent from Maven Central. pi-bridge retains its own Spring Boot BOM version. The CLI and subprocess tests target Linux; Maven tests use Python 3 for the mock `gh` process and do not require Pi, a model, or credentials.
 
 ```sh
 mvn -B -ntp clean verify
 java -jar target/pi-bridge-0.0.2-SNAPSHOT.jar --help
 ```
+
+With a Java 25 GraalVM JDK (`JAVA_HOME` and `PATH` set; CI uses GraalVM Community 25.0.2), a Linux C toolchain and zlib development headers:
+
+```sh
+mvn -B -ntp -Pnative clean verify
+./target/pi-bridge --help
+python3 -B tests/native-smoke.py target/pi-bridge
+bash tests/docker-worker.sh target/pi-bridge
+```
+
+The native profile builds a Linux executable without a JVM fallback. CI runs that ELF through the SQLite queue, synthetic Pi subprocess, YAML and mocked GitHub polling and the real Docker integration suite. The native executable needs no JVM flags; use it in place of the JAR invocations below if desired.
 
 Use a **trusted** Pi executable at an absolute path. The child uses a fixed argument list and a fresh temporary home and working directory. It gets a fixed `PATH` (`/usr/bin:/bin`), not your shell's environment. Install Pi with a runtime available on that path or point to a dedicated, trusted launcher that locates its own runtime. A per-user Pi installer that expects your usual `HOME` or `PATH` may not work unchanged.
 
@@ -30,7 +41,7 @@ Run real Pi smoke tests only with explicit owner approval and without production
 
 ## GitHub intake
 
-See [GitHub App setup, approval rules and supervised operation](GITHUB.md). Polling never launches Pi; one reviewed batch at a time can be explicitly dispatched in tools-disabled mode. No unattended execution of external content is supported.
+See [host `gh` authentication, approval rules and preview](GITHUB.md). Polling never launches Pi. External GitHub execution is disabled while isolated Docker dispatch remains a proposal.
 
 ## Local queue
 
@@ -111,7 +122,7 @@ Each container uses a private PID namespace, init, a read-only image, no extra c
 
 ### Test on a disposable Docker daemon
 
-After `mvn -B -ntp clean verify`, run `bash tests/docker-worker.sh` (requires Docker access, `jq`, `python3`, and `ssh-keygen`). The suite builds the actual worker, probes real Pi RPC startup without a model call, and uses generated SSH keys, a synthetic refresh through Pi's auth storage, and a local test SSH server. It exercises mount and network boundaries, denied repo/key/host cases, cache/workspace lifetimes, resource flags, cancellation, deadline and hard-kill recovery. It does not use real provider or GitHub credentials or publish an image.
+After `mvn -B -ntp clean verify`, run `bash tests/docker-worker.sh` (or pass `target/pi-bridge` after the native build) (requires Docker access, `jq`, `python3`, and `ssh-keygen`). The suite builds the actual worker, probes real Pi RPC startup without a model call, and uses generated SSH keys, a synthetic refresh through Pi's auth storage, and a local test SSH server. It exercises mount and network boundaries, denied repo/key/host cases, cache/workspace lifetimes, resource flags, cancellation, deadline and hard-kill recovery. It does not use real provider or GitHub credentials or publish an image.
 
 ## Protocol and limits
 

@@ -1,7 +1,7 @@
 # Architecture
-Accepted stack: Java 25, Spring Boot 4, Maven single module initially, groupId dev.praml, artifactId pi-bridge, package dev.praml.pibridge. JVM first; GraalVM optional. Jackson, Spring JDBC, SQLite, migration tooling (verify compatibility), Spring RestClient, Spring Security OAuth2 and Java MCP SDK when needed. Virtual threads for blocking I/O. No UI, multitenancy or Spring AI initially.
+Accepted stack: Java 25, Spring Boot 4, Maven single module initially, groupId dev.praml, artifactId pi-bridge, package dev.praml.pibridge. The JVM build and Linux GraalVM Native Image are both verified at runtime. Jackson, Spring JDBC, SQLite, migration tooling (verify compatibility), Spring RestClient, Spring Security OAuth2 and Java MCP SDK when needed. Virtual threads for blocking I/O. No UI, multitenancy or Spring AI initially.
 
-GitHub worker and MCP server feed one policy engine and durable task queue. Both use the same task identity and execution service. GitHub polling is configurable per section (default 15 seconds); GitHub App with least privilege. Human-created issues are discovered automatically, but execution requires verified authorization. MCP Streamable HTTP comes later, with authenticated access and scoped permissions.
+GitHub worker and MCP server feed one policy engine and durable task queue. Both use the same task identity and execution service. GitHub polling is configurable per section (default 15 seconds); authenticated host `gh api` with the dedicated Linux user's existing GitHub.com login. Human-created issues are discovered automatically, but execution requires verified authorization. MCP Streamable HTTP comes later, with authenticated access and scoped permissions.
 
 Pi adapter launches a fixed executable with argument array via ProcessBuilder, using RPC stdin/stdout and separately drained stderr. Verify actual RPC protocol and installed version. Correlate requests and events, bound message sizes, handle EOF, malformed messages, cancellation and timeouts. ProcessHandle is useful for local supervision, not a security boundary. The opt-in Docker worker adds OS isolation without moving the bridge or queue into Docker.
 
@@ -22,9 +22,9 @@ Pi adapter launches a fixed executable with argument array via ProcessBuilder, u
 
 ### Supervised GitHub intake (issue #8)
 
-- A standalone CLI poller uses GitHub App installation authentication and the fixed GitHub REST origin. Each section is its own user/team authorization union. Repository, team and user bindings use numeric IDs; the trusted bridge resolves membership with the team's organization installation. Only comments are instruction sources. Reaction approval is timestamp- and snapshot-bound; status reactions are not authority.
+- A standalone CLI poller invokes fixed `gh api` arguments on the host. Each section is its own user/team authorization union. Repository, team, observer and user bindings use numeric IDs. Current membership is checked with the host login's visibility of the team's organization. Only comments are instruction sources. Reaction approval is timestamp- and snapshot-bound; status reactions are not authority.
 - Schema v3 adds the source ledger, repository baselines, per-thread deadlines, authorization audit, and a GitHub origin marker. Polling observes and persists but never queues executable work. A separate lock serializes GitHub observations and fresh supervised revalidation; it is released before execution so polling can collect the next batch during the run.
-- A one-shot operator command checks the exact preview digest and claims a GitHub task under the existing worker lock. Consumption and the shared queue claim commit together. Ordinary workers do not claim GitHub tasks; local retries do not copy them. The dispatcher is tools-disabled and will not use a Docker-bound queue. See [policy and operational limits](GITHUB.md).
+- The exact-digest gate and atomic queue claim are tested with synthetic Pi but not exposed as execution commands. Local retries and ordinary workers cannot bypass the gate. Host credential isolation is required for real external dispatch; see [Docker proposal and operational limits](GITHUB.md).
 
 ### Future integrations
 

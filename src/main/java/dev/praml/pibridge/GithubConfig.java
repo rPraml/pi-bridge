@@ -6,7 +6,6 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -28,11 +27,10 @@ import org.yaml.snakeyaml.nodes.ScalarNode;
 import org.yaml.snakeyaml.nodes.SequenceNode;
 import org.yaml.snakeyaml.nodes.Tag;
 
-record GithubConfig(long appId, Path privateKey, Set<String> excludedUsers, Map<String, Section> sections) {
+record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections) {
     private static final int MAX_BYTES = 64 * 1024;
     private static final int MAX_DEPTH = 8;
     private static final Duration MAX_DURATION = Duration.ofHours(1);
-    private static final Pattern APP_ID = Pattern.compile("[1-9][0-9]*");
     private static final Pattern REPOSITORY = Pattern.compile("[a-z0-9][a-z0-9-]*/[a-z0-9_.-]+");
     private static final Pattern TEAM = Pattern.compile("[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_-]*");
     private static final Pattern USER = Pattern.compile("[a-z0-9][a-z0-9_-]*(?:\\[bot\\])?");
@@ -72,14 +70,12 @@ record GithubConfig(long appId, Path privateKey, Set<String> excludedUsers, Map<
             // Parser diagnostics may contain raw YAML snippets; do not attach the cause.
             throw invalid("expected one valid UTF-8 YAML document within parser limits");
         }
-        var top = fields(root, "document", "app-id", "private-key", "exclude-users", "github");
-        long appId = appId(top.get("app-id"));
-        Path privateKey = privateKey(top.get("private-key"));
+        var top = fields(root, "document", "exclude-users", "github");
         Set<String> excludedUsers = Set.copyOf(optionalList(top, "exclude-users", USER));
         var sections = new LinkedHashMap<String, Section>();
         var seenRepositories = new HashSet<String>();
         mapping(top.get("github"), "github").forEach((name, node) -> sections.put(name, section(node, seenRepositories)));
-        return new GithubConfig(appId, privateKey, excludedUsers, sections);
+        return new GithubConfig(excludedUsers, sections);
     }
 
     private static Section section(Node node, Set<String> seenRepositories) {
@@ -106,31 +102,6 @@ record GithubConfig(long appId, Path privateKey, Set<String> excludedUsers, Map<
         var poll = duration(fields, "poll-interval", Duration.ofSeconds(15), false);
         var debounce = duration(fields, "debounce", Duration.ofSeconds(60), true);
         return new Section(repositories, users, teams, poll, debounce);
-    }
-
-    private static long appId(@Nullable Node node) {
-        String value = scalar(node, "app-id", Tag.INT);
-        if (APP_ID.matcher(value).matches()) {
-            try {
-                return Long.parseLong(value);
-            } catch (NumberFormatException e) {
-                throw invalid("app-id is out of range");
-            }
-        }
-        throw invalid("app-id must be a positive decimal integer");
-    }
-
-    private static Path privateKey(@Nullable Node node) {
-        String value = scalar(node, "private-key", Tag.STR);
-        try {
-            Path path = Path.of(value);
-            if (path.isAbsolute()) {
-                return path;
-            }
-        } catch (InvalidPathException e) {
-            throw invalid("private-key is not a valid path");
-        }
-        throw invalid("private-key must be an absolute path");
     }
 
     private static Duration duration(Map<String, Node> fields, String field, Duration fallback, boolean allowZero) {

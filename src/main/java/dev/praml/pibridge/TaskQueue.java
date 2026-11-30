@@ -1,5 +1,6 @@
 package dev.praml.pibridge;
 
+import java.io.IOException;
 import java.io.Serial;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -97,6 +98,10 @@ final class TaskQueue {
     TaskQueue(QueueDatabase database) throws SQLException, Refusal {
         this.database = database;
         migrate();
+    }
+
+    QueueDatabase.WorkerLock lockGithub() throws IOException, Refusal {
+        return database.lockGithub();
     }
 
     private void migrate() throws SQLException, Refusal {
