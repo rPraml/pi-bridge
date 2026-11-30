@@ -20,7 +20,9 @@ import tools.jackson.databind.JsonNode;
 import static dev.praml.pibridge.RpcFailure.Kind.CANCELLED;
 import static dev.praml.pibridge.RpcFailure.Kind.CLEANUP;
 
-/** Local Docker control plane. Only the attach process talks RPC; its output never controls Docker. */
+/**
+ * Local Docker control plane. Only the attach process talks RPC; its output never controls Docker.
+ */
 final class DockerWorker {
     static final Duration STOP_GRACE = Duration.ofSeconds(16);
     private static final Duration CONTROL_TIMEOUT = Duration.ofSeconds(4);
@@ -45,8 +47,15 @@ final class DockerWorker {
     private String imageId = "";
     private String user = "";
 
-    private DockerWorker(Path executable, Path socket, String image, Duration timeout, Path auth,
-            @Nullable Path key, @Nullable Path knownHosts, @Nullable String model, String network) {
+    private DockerWorker(Path executable,
+            Path socket,
+            String image,
+            Duration timeout,
+            Path auth,
+            @Nullable Path key,
+            @Nullable Path knownHosts,
+            @Nullable String model,
+            String network) {
         this.executable = executable;
         this.socket = socket;
         this.image = image;
@@ -72,33 +81,35 @@ final class DockerWorker {
         String hosts = env.get("PI_BRIDGE_DOCKER_KNOWN_HOSTS");
         String model = env.get("PI_BRIDGE_DOCKER_MODEL");
         String network = env.getOrDefault("PI_BRIDGE_DOCKER_NETWORK", "bridge");
-        if (!IMAGE.matcher(image).matches() || !"auth.json".equals(auth.getFileName().toString())
-                || (sshKey == null) != (hosts == null) || (model != null && !MODEL.matcher(model).matches())
-                || !("bridge".equals(network) || "none".equals(network))) {
+        if (!IMAGE.matcher(image).matches() || !"auth.json".equals(auth
+                .getFileName()
+                .toString()) || (sshKey == null) != (hosts == null) || (model != null && !MODEL
+                .matcher(model)
+                .matches()) || !("bridge".equals(network) || "none".equals(network))) {
             throw new IllegalArgumentException();
         }
-        return new DockerWorker(executable, socket, image, PiExecution.timeout(seconds), auth,
-                sshKey == null ? null : absolute(sshKey), hosts == null ? null : absolute(hosts), model, network);
+        return new DockerWorker(executable, socket, image, PiExecution.timeout(seconds), auth, sshKey == null ? null : absolute(sshKey), hosts == null ? null : absolute(hosts), model, network);
     }
 
     void prepare(TaskQueue queue) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
-        String[] engine = control("info", "--format",
-                "{{.ID}} {{.MemoryLimit}} {{.SwapLimit}} {{.CPUCfsQuota}} {{.PidsLimit}} {{json .SecurityOptions}}")
-                .split(" ", 6);
+        String[] engine = control("info", "--format", "{{.ID}} {{.MemoryLimit}} {{.SwapLimit}} {{.CPUCfsQuota}} {{.PidsLimit}} {{json .SecurityOptions}}").split(" ", 6);
         if (engine.length != 6 || !engine[0].matches("[a-zA-Z0-9_:-]{1,128}")) {
             throw new IOException();
         }
         scope = Objects.requireNonNull(queue.dockerScope(new TaskQueue.DockerEndpoint(engine[0], socket.toString()))).toString();
         sweep();
         // Clean up even if a subsequent launch prerequisite changed since the crash.
-        if (!List.of(engine).subList(1, 5).stream().allMatch("true"::equals)
-                || engine[5].contains("name=rootless") || engine[5].contains("name=userns")) {
+        if (!List
+                .of(engine)
+                .subList(1, 5)
+                .stream()
+                .allMatch("true"::equals) || engine[5].contains("name=rootless") || engine[5].contains("name=userns")) {
             throw new IOException();
         }
-        String[] metadata = control("image", "inspect", "--format", "{{.Id}} {{.Config.User}} {{json .Config.Volumes}}", "--", image)
-                .split(" ", -1);
-        if (metadata.length != 3 || !metadata[0].startsWith("sha256:") || !ID.matcher(metadata[0].substring(7)).matches()
-                || !USER.matcher(metadata[1]).matches() || !("null".equals(metadata[2]) || "{}".equals(metadata[2]))) {
+        String[] metadata = control("image", "inspect", "--format", "{{.Id}} {{.Config.User}} {{json .Config.Volumes}}", "--", image).split(" ", -1);
+        if (metadata.length != 3 || !metadata[0].startsWith("sha256:") || !ID.matcher(metadata[0].substring(7)).matches() || !USER
+                .matcher(metadata[1])
+                .matches() || !("null".equals(metadata[2]) || "{}".equals(metadata[2]))) {
             throw new IOException();
         }
         imageId = metadata[0];
@@ -163,23 +174,19 @@ final class DockerWorker {
     }
 
     private List<String> createArgs(String name) {
-        var args = new ArrayList<>(List.of("create", "--name", name, "--label", LABEL + "=" + scope,
-                "--interactive", "--init", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                "--no-healthcheck", "--restart=no", "--pull=never", "--log-driver=none", "--user", user, "--workdir", "/workspace",
-                "--network", network, "--cpus=2", "--memory=2g", "--memory-swap=2g", "--pids-limit=128",
-                "--shm-size=32m", "--ulimit", "nofile=1024:1024",
-                "--tmpfs", tmpfs("/workspace", "512m", true), "--tmpfs", tmpfs("/home/worker", "64m", true),
-                "--tmpfs", tmpfs("/tmp", "128m", true), "--tmpfs", tmpfs("/pi-agent", "16m", false),
-                "--mount", "type=volume,source=pibridge-cache-" + scope + ",target=/cache",
-                "--mount", bind(auth, "/pi-agent/auth.json", false)));
+        var args = new ArrayList<>(List.of("create", "--name", name, "--label", LABEL + "=" + scope, "--interactive", "--init"));
+        args.addAll(List.of("--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--no-healthcheck", "--restart=no", "--pull=never"));
+        args.addAll(List.of("--log-driver=none", "--user", user, "--workdir", "/workspace", "--network", network));
+        args.addAll(List.of("--cpus=2", "--memory=2g", "--memory-swap=2g", "--pids-limit=128", "--shm-size=32m", "--ulimit", "nofile=1024:1024"));
+        args.addAll(List.of("--tmpfs", tmpfs("/workspace", "512m", true), "--tmpfs", tmpfs("/home/worker", "64m", true)));
+        args.addAll(List.of("--tmpfs", tmpfs("/tmp", "128m", true), "--tmpfs", tmpfs("/pi-agent", "16m", false)));
+        args.addAll(List.of("--mount", "type=volume,source=pibridge-cache-" + scope + ",target=/cache", "--mount", bind(auth, "/pi-agent/auth.json", false)));
         if (key != null && knownHosts != null) {
-            args.addAll(List.of("--mount", bind(key, "/credentials/git_key", true),
-                    "--mount", bind(knownHosts, "/credentials/known_hosts", true)));
+            args.addAll(List.of("--mount", bind(key, "/credentials/git_key", true), "--mount", bind(knownHosts, "/credentials/known_hosts", true)));
         }
-        args.addAll(List.of("--entrypoint", "/usr/local/bin/pi-bridge-worker", imageId,
-                "--mode", "rpc", "--no-session", "--no-extensions", "--no-mcp", "--no-approve", "--offline",
-                "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
-                "--tools", "read,bash,edit,write"));
+        args.addAll(List.of("--entrypoint", "/usr/local/bin/pi-bridge-worker", imageId, "--mode", "rpc"));
+        args.addAll(List.of("--no-session", "--no-extensions", "--no-mcp", "--no-approve", "--offline"));
+        args.addAll(List.of("--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--tools", "read,bash,edit,write"));
         if (model != null) {
             args.addAll(List.of("--model", model));
         }
@@ -224,9 +231,9 @@ final class DockerWorker {
     }
 
     private void verifyFile(Path file, int required, int forbidden) throws IOException {
-        if (!file.equals(file.toRealPath()) || !Files.isRegularFile(file) || !Files.isReadable(file)
-                || !Integer.valueOf(1).equals(Files.getAttribute(file, "unix:nlink"))
-                || !user.startsWith(Files.getAttribute(file, "unix:uid") + ":")) {
+        if (!file.equals(file.toRealPath()) || !Files.isRegularFile(file) || !Files.isReadable(file) || !Integer
+                .valueOf(1)
+                .equals(Files.getAttribute(file, "unix:nlink")) || !user.startsWith(Files.getAttribute(file, "unix:uid") + ":")) {
             throw new IOException();
         }
         int mode = mode(file);
@@ -260,8 +267,10 @@ final class DockerWorker {
     }
 
     private String control(String... args) throws IOException {
-        Process process = command(args).redirectInput(ProcessBuilder.Redirect.from(Path.of("/dev/null").toFile()))
-                .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        Process process = command(args)
+                .redirectInput(ProcessBuilder.Redirect.from(Path.of("/dev/null").toFile()))
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start();
         var output = new FutureTask<>(() -> process.getInputStream().readNBytes(CONTROL_LIMIT + 1));
         Thread reader = Thread.ofVirtual().name("docker-control").start(output);
         long until = System.nanoTime() + CONTROL_TIMEOUT.toNanos();
@@ -270,8 +279,7 @@ final class DockerWorker {
         try {
             while (System.nanoTime() < until) {
                 try {
-                    if (!process.waitFor(Math.max(0, until - System.nanoTime()), TimeUnit.NANOSECONDS)
-                            || !reader.join(Duration.ofNanos(Math.max(0, until - System.nanoTime())))) {
+                    if (!process.waitFor(Math.max(0, until - System.nanoTime()), TimeUnit.NANOSECONDS) || !reader.join(Duration.ofNanos(Math.max(0, until - System.nanoTime())))) {
                         break;
                     }
                     byte[] bytes = output.resultNow();

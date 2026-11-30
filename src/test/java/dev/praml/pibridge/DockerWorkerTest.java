@@ -166,8 +166,7 @@ class DockerWorkerTest {
 
     @Test
     void rejectsUnusableEngineImageAndMalformedRecoveryResults() throws Exception {
-        for (String bad : new String[]{"", "bad/id true true true true null", "test-engine true false true true null",
-            "test-engine true true true true [\"name=rootless\"]", "test-engine true true true true [\"name=userns\"]"}) {
+        for (String bad : new String[]{"", "bad/id true true true true null", "test-engine true false true true null", "test-engine true true true true [\"name=rootless\"]", "test-engine true true true true [\"name=userns\"]"}) {
             Files.writeString(temp.resolve("engine"), bad);
             assertThrows(java.io.IOException.class, () -> worker().prepare(queue));
         }
@@ -175,8 +174,7 @@ class DockerWorkerTest {
         Files.writeString(temp.resolve("containers"), "not a container id");
         assertThrows(java.io.IOException.class, () -> worker().prepare(queue));
         Files.delete(temp.resolve("containers"));
-        for (String bad : new String[]{"", "other " + imageMetadata, imageMetadata.replace("sha256:", "other:"),
-            "sha256:abc 123:123 null", "sha256:" + ID + " 0:0 null", imageMetadata.replace("null", "{\"/host\":{}}")}) {
+        for (String bad : new String[]{"", "other " + imageMetadata, imageMetadata.replace("sha256:", "other:"), "sha256:abc 123:123 null", "sha256:" + ID + " 0:0 null", imageMetadata.replace("null", "{\"/host\":{}}")}) {
             Files.writeString(temp.resolve("image"), bad);
             assertThrows(java.io.IOException.class, () -> worker().prepare(queue));
         }
@@ -225,8 +223,7 @@ class DockerWorkerTest {
         invalid("PI_BRIDGE_DOCKER_KNOWN_HOSTS", temp.resolve("missing-pair").toString());
         invalid("PI_BRIDGE_DOCKER_NETWORK", "host");
         invalid("PI_BRIDGE_DOCKER_MODEL", "--unexpected");
-        assertThrows(IllegalArgumentException.class, () -> DockerWorker.configure("worker", Map.of(
-                "PI_BRIDGE_DOCKER_SOCKET", env.getOrDefault("PI_BRIDGE_DOCKER_SOCKET", "")), "1", docker));
+        assertThrows(IllegalArgumentException.class, () -> DockerWorker.configure("worker", Map.of("PI_BRIDGE_DOCKER_SOCKET", env.getOrDefault("PI_BRIDGE_DOCKER_SOCKET", "")), "1", docker));
     }
 
     private void invalid(String name, String value) {

@@ -83,10 +83,8 @@ class TaskQueueTest {
         assertTrue(scope != null);
         assertEquals(scope, new TaskQueue(database).dockerScope(endpoint));
         assertEquals(WORKER_MODE, assertThrows(TaskQueue.Refusal.class, () -> reopened.dockerScope(null)).kind);
-        assertEquals(WORKER_MODE, assertThrows(TaskQueue.Refusal.class,
-                () -> reopened.dockerScope(new TaskQueue.DockerEndpoint("other-engine", "/run/test.sock"))).kind);
-        assertEquals(WORKER_MODE, assertThrows(TaskQueue.Refusal.class,
-                () -> reopened.dockerScope(new TaskQueue.DockerEndpoint("test-engine", "/run/other.sock"))).kind);
+        assertEquals(WORKER_MODE, assertThrows(TaskQueue.Refusal.class, () -> reopened.dockerScope(new TaskQueue.DockerEndpoint("other-engine", "/run/test.sock"))).kind);
+        assertEquals(WORKER_MODE, assertThrows(TaskQueue.Refusal.class, () -> reopened.dockerScope(new TaskQueue.DockerEndpoint("test-engine", "/run/other.sock"))).kind);
     }
 
     @Test

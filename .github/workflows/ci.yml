@@ -112,8 +112,4 @@ jobs:
       - name: Check tracked Java and XML offline
         run: |
           .baseline-ci/spikes/java25/qodana/format pull
-          if ! python3 -B .baseline-ci/scripts/format.py check --repo "$PWD"; then
-            python3 -B .baseline-ci/scripts/format.py write --repo "$PWD"
-            git diff -- src
-            exit 1
-          fi
+          python3 -B .baseline-ci/scripts/format.py check --repo "$PWD"
