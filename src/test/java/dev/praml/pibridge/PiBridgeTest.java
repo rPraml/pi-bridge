@@ -1,11 +1,5 @@
 package dev.praml.pibridge;
 
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
-
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -15,16 +9,29 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static dev.praml.pibridge.PiRpc.Command.PROMPT;
 import static dev.praml.pibridge.PiRpc.Command.STATE;
 import static dev.praml.pibridge.PiRpc.JSON;
-import static dev.praml.pibridge.RpcFailure.Kind.*;
-import static org.junit.jupiter.api.Assertions.*;
+import static dev.praml.pibridge.RpcFailure.Kind.BUSY;
+import static dev.praml.pibridge.RpcFailure.Kind.CANCELLED;
+import static dev.praml.pibridge.RpcFailure.Kind.START;
+import static dev.praml.pibridge.RpcFailure.Kind.TIMEOUT;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Timeout(15)
 class PiBridgeTest {
-    @TempDir Path temp;
+    @TempDir
+    Path temp;
 
     @Test
     void stateOutputsOnlySelectedDataAndNormalShutdown() throws Exception {
@@ -65,12 +72,24 @@ class PiBridgeTest {
     }
 
     @ParameterizedTest
-    @CsvSource({
-            "empty, PROTOCOL", "malformed, PROTOCOL", "duplicate, PROTOCOL", "trailing, PROTOCOL",
-            "invalid-utf8, PROTOCOL", "truncated, PROTOCOL", "wrong-id, PROTOCOL", "wrong-command, PROTOCOL",
-            "invalid-success, PROTOCOL", "eof, EOF", "long-line, OUTPUT_LIMIT", "stdout-flood, OUTPUT_LIMIT",
-            "stderr-flood, OUTPUT_LIMIT", "rejected, REJECTED", "bad-exit, EXIT", "late-invalid, PROTOCOL"
-    })
+    @CsvSource(textBlock = """
+            empty, PROTOCOL
+            malformed, PROTOCOL
+            duplicate, PROTOCOL
+            trailing, PROTOCOL
+            invalid-utf8, PROTOCOL
+            truncated, PROTOCOL
+            wrong-id, PROTOCOL
+            wrong-command, PROTOCOL
+            invalid-success, PROTOCOL
+            eof, EOF
+            long-line, OUTPUT_LIMIT
+            stdout-flood, OUTPUT_LIMIT
+            stderr-flood, OUTPUT_LIMIT
+            rejected, REJECTED
+            bad-exit, EXIT
+            late-invalid, PROTOCOL
+            """)
     void failsClosedWithSanitizedDiagnostics(String mode, RpcFailure.Kind error) throws Exception {
         Result result = cli("state", mode, "");
         assertEquals(1, result.code);
@@ -79,8 +98,13 @@ class PiBridgeTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"provider-error, RUN_FAILED, 1", "aborted, RUN_FAILED, 1", "queued, PROTOCOL, 1",
-            "unsettled, TIMEOUT, 124", "shutdown-hang, TIMEOUT, 124"})
+    @CsvSource(textBlock = """
+            provider-error, RUN_FAILED, 1
+            aborted, RUN_FAILED, 1
+            queued, PROTOCOL, 1
+            unsettled, TIMEOUT, 124
+            shutdown-hang, TIMEOUT, 124
+            """)
     void detectsRunAndShutdownFailures(String mode, RpcFailure.Kind error, int code) throws Exception {
         Result result = cli("shutdown-hang".equals(mode) ? "state" : "prompt", mode, "test");
         assertEquals(code, result.code);
@@ -137,8 +161,7 @@ class PiBridgeTest {
     @Test
     void sigtermCancelsTheCliAndCleansUpItsChildTree() throws Exception {
         Path config = Files.createDirectory(temp.resolve("dedicated-fixture-config"));
-        var process = new ProcessBuilder(javaBin(), "-cp", classPath(), PiBridge.class.getName(),
-                "state", launcher("tree").toString());
+        var process = new ProcessBuilder(javaBin(), "-cp", classPath(), PiBridge.class.getName(), "state", launcher("tree").toString());
         process.environment().put("PI_BRIDGE_AGENT_DIR", config.toString());
         Process cli = process.start();
         try {
@@ -163,8 +186,7 @@ class PiBridgeTest {
 
     @Test
     void actualCliDoesNotForwardParentEnvironment() throws Exception {
-        var process = new ProcessBuilder(javaBin(), "-cp", classPath(), PiBridge.class.getName(),
-                "state", launcher("state").toString());
+        var process = new ProcessBuilder(javaBin(), "-cp", classPath(), PiBridge.class.getName(), "state", launcher("state").toString());
         process.environment().remove("PI_BRIDGE_AGENT_DIR");
         process.environment().put("SYNTHETIC_PARENT_SECRET", "SYNTHETIC_SENSITIVE_MARKER");
         Process cli = process.start();
@@ -181,7 +203,7 @@ class PiBridgeTest {
         long deadline = System.nanoTime() + Duration.ofSeconds(6).toNanos();
         while (System.nanoTime() < deadline) {
             if (Files.isRegularFile(file)) {
-                String[] parts = Files.readString(file).trim().split(" ");
+                String[] parts = Files.readString(file).trim().split(" ", -1);
                 if (parts.length == 2 && !parts[1].isEmpty()) {
                     return new long[]{Long.parseLong(parts[0]), Long.parseLong(parts[1])};
                 }
@@ -192,29 +214,30 @@ class PiBridgeTest {
     }
 
     private Result cli(String command, String mode, String input) throws Exception {
-        return run(new String[]{command, launcher(mode).toString(), "unsettled".equals(mode) ? "2" : "8"},
-                input.getBytes(StandardCharsets.UTF_8));
+        String timeout = "unsettled".equals(mode) ? "2" : "8";
+        return run(new String[]{command, launcher(mode).toString(), timeout}, input.getBytes(StandardCharsets.UTF_8));
     }
 
     private static Result run(String[] args, byte[] input) {
         var out = new ByteArrayOutputStream();
         var err = new ByteArrayOutputStream();
-        int code = PiBridge.run(args, Map.of(), new ByteArrayInputStream(input),
-                new PrintStream(out, true, StandardCharsets.UTF_8), new PrintStream(err, true, StandardCharsets.UTF_8));
+        var stdout = new PrintStream(out, true, StandardCharsets.UTF_8);
+        var stderr = new PrintStream(err, true, StandardCharsets.UTF_8);
+        int code = PiBridge.run(args, Map.of(), new ByteArrayInputStream(input), stdout, stderr);
         return new Result(code, out.toString(StandardCharsets.UTF_8), err.toString(StandardCharsets.UTF_8));
     }
 
     private Path launcher(String mode) throws Exception {
         Path path = temp.resolve("synthetic executable");
-        Files.writeString(path, "#!/bin/sh\nexec " + quote(javaBin()) + " -cp " + quote(classPath()) + " "
-                + SyntheticPi.class.getName() + " " + quote(mode) + " \"$@\"\n");
+        String fixture = SyntheticPi.class.getName();
+        String command = String.join(" ", "exec", quote(javaBin()), "-cp", quote(classPath()), fixture, quote(mode), "\"$@\"");
+        Files.writeString(path, "#!/bin/sh\n" + command + "\n");
         assertTrue(path.toFile().setExecutable(true, true));
         return path;
     }
 
     private ProcessBuilder child(String mode) {
-        return new ProcessBuilder(javaBin(), "-cp", classPath(), SyntheticPi.class.getName(), mode)
-                .directory(temp.toFile());
+        return new ProcessBuilder(javaBin(), "-cp", classPath(), SyntheticPi.class.getName(), mode).directory(temp.toFile());
     }
 
     private static String javaBin() {
@@ -229,5 +252,6 @@ class PiBridgeTest {
         return "'" + value.replace("'", "'\"'\"'") + "'";
     }
 
-    private record Result(int code, String out, String err) {}
+    private record Result(int code, String out, String err) {
+    }
 }

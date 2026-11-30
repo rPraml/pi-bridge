@@ -5,10 +5,10 @@ Status: **0.0.1 local RPC proof of concept**. Java 25, a Spring Boot 4 Maven bui
 
 ## Build and run
 
-Requires a Java 25 JDK. The Maven Wrapper downloads the pinned Maven distribution if needed. The CLI and subprocess tests target Linux; the tests do not require Pi, a model, or credentials.
+Requires a Java 25 JDK and installed Maven 3.9+. The build uses the published [Baseline 0.1.0](https://github.com/rPraml/baseline/releases/tag/v0.1.0) Spring Boot parent from Maven Central. pi-bridge retains its own Spring Boot BOM version. The CLI and subprocess tests target Linux; the tests do not require Pi, a model, or credentials.
 
 ```sh
-./mvnw --batch-mode verify
+mvn -B -ntp clean verify
 java -jar target/pi-bridge-0.0.1.jar --help
 ```
 
