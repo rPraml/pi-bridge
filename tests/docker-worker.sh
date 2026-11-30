@@ -4,8 +4,14 @@ set -euo pipefail
 umask 077
 
 cd "$(dirname "$0")/.."
-jar="${1:-target/pi-bridge-0.0.2-SNAPSHOT.jar}"
-[[ -f "$jar" && "$(id -u)" != 0 && "$(id -g)" != 0 ]]
+artifact="${1:-target/pi-bridge-0.0.2-SNAPSHOT.jar}"
+[[ -f "$artifact" && "$(id -u)" != 0 && "$(id -g)" != 0 ]]
+if [[ "$artifact" == *.jar ]]; then
+    bridge_cmd=(java --enable-native-access=ALL-UNNAMED -jar "$artifact")
+else
+    [[ -x "$artifact" ]]
+    bridge_cmd=("$(realpath "$artifact")")
+fi
 unset DOCKER_CONTEXT
 export PI_BRIDGE_DOCKER_SOCKET="${PI_BRIDGE_DOCKER_SOCKET:-/run/docker.sock}"
 export DOCKER_HOST="unix://$PI_BRIDGE_DOCKER_SOCKET"
@@ -94,12 +100,13 @@ export PI_BRIDGE_DOCKER_KNOWN_HOSTS="$work/known_hosts"
 export PI_BRIDGE_DOCKER_NETWORK=bridge
 export PI_BRIDGE_TEST_HOST_SECRET=synthetic
 export SSH_AUTH_SOCK="$work/not-an-agent"
+export GH_TOKEN=synthetic-host-only
+export GH_CONFIG_DIR="$work/host-gh-config"
 unset PI_BRIDGE_DOCKER_MODEL
 
-java_cmd=(java --enable-native-access=ALL-UNNAMED -jar "$jar")
-bridge() { "${java_cmd[@]}" "$@"; }
+bridge() { "${bridge_cmd[@]}" "$@"; }
 start_worker() {
-    "${java_cmd[@]}" worker docker "$1" "$fixture" "$2" >>"$work/worker.out" 2>>"$work/worker.err" &
+    "${bridge_cmd[@]}" worker docker "$1" "$fixture" "$2" >>"$work/worker.out" 2>>"$work/worker.err" &
     worker_pid=$!
 }
 stop_worker() {
@@ -168,6 +175,7 @@ docker inspect "$cid" | jq -e '.[0] |
     .HostConfig.NanoCpus == 2000000000 and .HostConfig.Memory == 2147483648 and
     .HostConfig.MemorySwap == .HostConfig.Memory and .HostConfig.PidsLimit == 128 and
     .HostConfig.LogConfig.Type == "none" and (.HostConfig.PortBindings // {}) == {} and
+    (any(.Config.Env[]; test("^(GH_|GITHUB_TOKEN=)")) | not) and
     ([.Mounts[] | select(.Type == "bind") | .Destination] | sort) ==
         ["/credentials/git_key", "/credentials/known_hosts", "/pi-agent/auth.json"]' >/dev/null
 bridge cancel "$queue" "$cancel" >/dev/null

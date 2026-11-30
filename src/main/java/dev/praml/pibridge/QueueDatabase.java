@@ -26,6 +26,7 @@ import org.sqlite.SQLiteConfig;
 final class QueueDatabase {
     static final String DB_NAME = "queue.sqlite";
     private static final String LOCK_NAME = "worker.lock";
+    private static final String GITHUB_LOCK_NAME = "github.lock";
     private static final Set<Object> JVM_LOCKS = ConcurrentHashMap.newKeySet();
 
     private final Path directory;
@@ -51,7 +52,7 @@ final class QueueDatabase {
         directory = requested;
         Path database = createFile(directory.resolve(DB_NAME));
         verifyFile(database);
-        for (String name : List.of(DB_NAME + "-journal", DB_NAME + "-wal", DB_NAME + "-shm", LOCK_NAME)) {
+        for (String name : List.of(DB_NAME + "-journal", DB_NAME + "-wal", DB_NAME + "-shm", LOCK_NAME, GITHUB_LOCK_NAME)) {
             try {
                 verifyFile(directory.resolve(name));
             } catch (NoSuchFileException ignored) {
@@ -86,7 +87,15 @@ final class QueueDatabase {
      * The lock file is never deleted or replaced, including during normal shutdown.
      */
     WorkerLock lockWorker() throws IOException, TaskQueue.Refusal {
-        Path file = createFile(directory.resolve(LOCK_NAME));
+        return lock(LOCK_NAME);
+    }
+
+    WorkerLock lockGithub() throws IOException, TaskQueue.Refusal {
+        return lock(GITHUB_LOCK_NAME);
+    }
+
+    private WorkerLock lock(String name) throws IOException, TaskQueue.Refusal {
+        Path file = createFile(directory.resolve(name));
         Object key = verifyFile(file);
         // On POSIX, opening and closing another channel to the same inode can release our lock.
         if (!JVM_LOCKS.add(key)) {

@@ -23,6 +23,8 @@ public final class PiBridge {
                    java -jar pi-bridge-0.0.2-SNAPSHOT.jar retry /absolute/queue-dir task-id new-idempotency-key
                    java -jar pi-bridge-0.0.2-SNAPSHOT.jar worker run /absolute/queue-dir /absolute/pi [timeout-seconds] [concurrency]
                    java -jar pi-bridge-0.0.2-SNAPSHOT.jar worker docker /absolute/queue-dir image [timeout-seconds]
+                   java -jar pi-bridge-0.0.2-SNAPSHOT.jar github poll config.yaml /absolute/queue-dir [--once]
+                   java -jar pi-bridge-0.0.2-SNAPSHOT.jar github preview config.yaml /absolute/queue-dir owner/repo thread
             Queue commands use SQLite JNI; use --enable-native-access=ALL-UNNAMED before -jar.""";
 
     private PiBridge() {
@@ -62,6 +64,9 @@ public final class PiBridge {
         if (args.length == 1 && "--help".equals(args[0])) {
             out.println(USAGE);
             return 0;
+        }
+        if (args.length > 0 && "github".equals(args[0])) {
+            return GithubCli.run(args, env, out, err);
         }
         if (args.length > 0 && QueueCli.supports(args[0])) {
             return QueueCli.run(args, env, input, out, err);

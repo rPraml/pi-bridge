@@ -75,6 +75,58 @@ final class LocalWorker {
         }
     }
 
+    @FunctionalInterface
+    interface GithubGate {
+        TaskQueue.@Nullable Claim claim(TaskQueue queue,
+                String owner) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException;
+    }
+
+    /**
+     * A single reviewed claim; never visits the regular backlog or uses a coding-tools runner.
+     */
+    TaskQueue.@Nullable Task runGithub(QueueDatabase database,
+            GithubGate gate) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+        if (docker != null || concurrency != 1) {
+            throw new IllegalStateException();
+        }
+        var lock = database.lockWorker();
+        try {
+            var queue = new TaskQueue(database);
+            queue.dockerScope(null);
+            queue.recover();
+            var claim = gate.claim(queue, owner);
+            if (claim == null) {
+                return null;
+            }
+            var attempt = new Attempt(claim);
+            active.add(attempt);
+            try {
+                checkInterrupted();
+                if (!queue.cancellationRequests(owner).contains(claim.id())) {
+                    checkInterrupted();
+                    attempt.thread.start();
+                }
+                err.println("pi-bridge: supervised GitHub task " + claim.id());
+                while (attempt.thread.isAlive()) {
+                    if (queue.cancellationRequests(owner).contains(claim.id())) {
+                        attempt.interrupt();
+                    }
+                    attempt.thread.join(Duration.ofMillis(100));
+                }
+                finish(queue, attempt, false);
+                return queue.status(claim.id()).task();
+            } catch (InterruptedException e) {
+                stopAttempts();
+                finish(queue, attempt, true);
+                throw e;
+            } finally {
+                stopAttempts();
+            }
+        } finally {
+            releaseWhenQuiescent(lock);
+        }
+    }
+
     private void tick(TaskQueue queue) throws SQLException, TaskQueue.Refusal, InterruptedException, IOException {
         if (!active.isEmpty()) {
             var cancelled = queue.cancellationRequests(owner);

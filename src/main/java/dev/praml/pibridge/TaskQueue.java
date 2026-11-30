@@ -1,5 +1,6 @@
 package dev.praml.pibridge;
 
+import java.io.IOException;
 import java.io.Serial;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -25,7 +26,7 @@ final class TaskQueue {
     static final int TASK_LIMIT = 1_000;
     static final int PAGE_SIZE = 100;
     static final int RESULT_LIMIT = 256 * 1024;
-    private static final int SCHEMA_VERSION = 2;
+    private static final int SCHEMA_VERSION = 3;
     private static final String COLUMNS = "id, retry_of, state, created_at, updated_at";
 
     enum State {
@@ -70,7 +71,8 @@ final class TaskQueue {
             UNKNOWN_TASK("unknown task"), KEY_CONFLICT("idempotency key already used for a different submission"), // Identity
             QUEUE_FULL("task storage limit reached"), NOT_RETRYABLE("only failed, cancelled or interrupted tasks are retryable"), // Limits
             WORKER_LOCKED("another worker owns this queue"), SCHEMA("unsupported queue schema version"), // Startup
-            WORKER_MODE("this queue requires Docker recovery on its original daemon and socket");
+            WORKER_MODE("this queue requires Docker recovery on its original daemon and socket"), // Docker binding
+            GITHUB_RETRY("GitHub tasks cannot be retried through the local queue");
 
             final String diagnostic;
 
@@ -96,6 +98,10 @@ final class TaskQueue {
     TaskQueue(QueueDatabase database) throws SQLException, Refusal {
         this.database = database;
         migrate();
+    }
+
+    QueueDatabase.WorkerLock lockGithub() throws IOException, Refusal {
+        return database.lockGithub();
     }
 
     private void migrate() throws SQLException, Refusal {
@@ -145,7 +151,10 @@ final class TaskQueue {
                                 scope TEXT NOT NULL
                             ) STRICT
                             """);
-                    sql.executeUpdate("PRAGMA user_version = 2");
+                }
+                if (version >= 0 && version < SCHEMA_VERSION) {
+                    GithubStore.migrate(sql);
+                    sql.executeUpdate("PRAGMA user_version = 3");
                 } else if (version != SCHEMA_VERSION) {
                     throw Refusal.Kind.SCHEMA.error();
                 }
@@ -276,10 +285,30 @@ final class TaskQueue {
         });
     }
 
+    // Called only inside the same write transaction that consumes the reviewed GitHub revisions.
+    static Claim claimGithub(Connection connection, String worker, String prompt) throws SQLException, Refusal {
+        try (var count = connection.createStatement(); var rows = count.executeQuery("SELECT count(*) FROM tasks")) {
+            rows.next();
+            if (rows.getInt(1) >= TASK_LIMIT) {
+                throw Refusal.Kind.QUEUE_FULL.error();
+            }
+        }
+        UUID id = UUID.randomUUID();
+        String now = now();
+        try (var insert = sql(connection, """
+                INSERT INTO tasks (id, idempotency_key, prompt, state, owner, created_at, updated_at, github)
+                VALUES (?, ?, ?, 'RUNNING', ?, ?, ?, 1)
+                """, id.toString(), "github:" + id, prompt, worker, now, now)) {
+            insert.executeUpdate();
+        }
+        audit(connection, id, null, State.RUNNING, "GITHUB_SUPERVISED_CLAIM", now);
+        return new Claim(id, worker, prompt);
+    }
+
     @Nullable Claim claim(String worker) throws SQLException, Refusal {
         return transaction(true, connection -> {
             Claim claim;
-            String oldest = "SELECT id, prompt FROM tasks WHERE state = 'QUEUED' ORDER BY rowid LIMIT 1";
+            String oldest = "SELECT id, prompt FROM tasks WHERE state = 'QUEUED' AND github = 0 ORDER BY rowid LIMIT 1";
             try (var query = sql(connection, oldest); var rows = query.executeQuery()) {
                 if (!rows.next()) {
                     return null;
@@ -358,9 +387,12 @@ final class TaskQueue {
     }
 
     private static String prompt(Connection connection, UUID id) throws SQLException, Refusal {
-        try (var query = sql(connection, "SELECT prompt FROM tasks WHERE id = ?", id.toString()); var rows = query.executeQuery()) {
+        try (var query = sql(connection, "SELECT prompt, github FROM tasks WHERE id = ?", id.toString()); var rows = query.executeQuery()) {
             if (!rows.next()) {
                 throw Refusal.Kind.UNKNOWN_TASK.error();
+            }
+            if (rows.getInt(2) != 0) {
+                throw Refusal.Kind.GITHUB_RETRY.error();
             }
             return rows.getString(1);
         }
@@ -424,7 +456,7 @@ final class TaskQueue {
         return Instant.now().toString();
     }
 
-    private static PreparedStatement sql(Connection connection, String query, @Nullable String... values) throws SQLException {
+    static PreparedStatement sql(Connection connection, String query, @Nullable String... values) throws SQLException {
         PreparedStatement statement = connection.prepareStatement(query);
         try {
             for (int i = 0; i < values.length; i++) {
@@ -438,11 +470,11 @@ final class TaskQueue {
     }
 
     @FunctionalInterface
-    private interface Transaction<T extends @Nullable Object> {
+    interface Transaction<T extends @Nullable Object> {
         T run(Connection connection) throws SQLException, Refusal;
     }
 
-    private <T extends @Nullable Object> T transaction(boolean write, Transaction<T> operation) throws SQLException, Refusal {
+    <T extends @Nullable Object> T transaction(boolean write, Transaction<T> operation) throws SQLException, Refusal {
         // Explicit transaction SQL avoids JDBC drivers that immediately begin another transaction on commit.
         try (var connection = database.connect(); var control = connection.createStatement()) {
             control.executeUpdate(write ? "BEGIN IMMEDIATE" : "BEGIN");

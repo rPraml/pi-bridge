@@ -11,6 +11,7 @@ import java.util.regex.Pattern;
 import org.sqlite.SQLiteErrorCode;
 import org.sqlite.SQLiteException;
 import tools.jackson.core.JacksonException;
+import tools.jackson.databind.node.ObjectNode;
 
 import static dev.praml.pibridge.PiRpc.JSON;
 
@@ -35,24 +36,26 @@ final class QueueCli {
                     require(args.length == 3);
                     String key = key(args[2]);
                     String prompt = prompt(input);
-                    print(out, queue(args[1]).submit(key, null, prompt));
+                    out.println(taskJson(queue(args[1]).submit(key, null, prompt)));
                 }
                 case "list" -> {
                     require(args.length == 2 || args.length == 3);
                     var before = args.length == 3 ? id(args[2]) : null;
-                    print(out, queue(args[1]).list(before));
+                    var tasks = JSON.createArrayNode();
+                    queue(args[1]).list(before).forEach(task -> tasks.add(taskJson(task)));
+                    out.println(tasks);
                 }
                 case "status", "cancel" -> {
                     require(args.length == 3);
                     UUID id = id(args[2]);
                     var queue = queue(args[1]);
-                    print(out, "status".equals(args[0]) ? queue.status(id) : queue.cancel(id));
+                    out.println("status".equals(args[0]) ? statusJson(queue.status(id)) : taskJson(queue.cancel(id)));
                 }
                 case "retry" -> {
                     require(args.length == 4);
                     UUID retryOf = id(args[2]);
                     String key = key(args[3]);
-                    print(out, queue(args[1]).submit(key, retryOf, null));
+                    out.println(taskJson(queue(args[1]).submit(key, retryOf, null)));
                 }
                 default -> throw new IllegalArgumentException();
             }
@@ -130,7 +133,31 @@ final class QueueCli {
         }
     }
 
-    private static void print(PrintStream out, Object result) {
-        out.println(JSON.writeValueAsString(result));
+    // Explicit JSON keeps the CLI schema identical for the JVM and closed-world native image.
+    private static ObjectNode taskJson(TaskQueue.Task task) {
+        var result = JSON.createObjectNode().put("id", task.id().toString());
+        var retryOf = task.retryOf();
+        return result
+                .put("retryOf", retryOf == null ? null : retryOf.toString())
+                .put("state", task.state().name())
+                .put("createdAt", task.createdAt())
+                .put("updatedAt", task.updatedAt());
+    }
+
+    private static ObjectNode statusJson(TaskQueue.Status status) {
+        var result = JSON.createObjectNode();
+        result.set("task", taskJson(status.task()));
+        result.set("result", status.result());
+        var audit = result.putArray("audit");
+        for (var event : status.audit()) {
+            var from = event.from();
+            audit
+                    .addObject()
+                    .put("from", from == null ? null : from.name())
+                    .put("to", event.to().name())
+                    .put("reason", event.reason())
+                    .put("at", event.at());
+        }
+        return result;
     }
 }
