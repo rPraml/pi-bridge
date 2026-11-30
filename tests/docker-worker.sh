@@ -129,7 +129,7 @@ active_container() {
     local id
     for ((i=0; i<80; i++)); do
         id=$(docker ps -q --filter "label=dev.praml.pi-bridge.test=$tag" --filter "name=$1")
-        if [[ -n "$id" ]] && docker top "$id" -eo args | grep -q 'sleep 180'; then
+        if [[ -n "$id" ]] && docker top "$id" -eo pid,args | grep -q 'sleep 180'; then
             echo "$id"
             return
         fi
