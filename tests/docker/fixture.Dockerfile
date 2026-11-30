@@ -1,4 +1,4 @@
-ARG WORKER_IMAGE
+ARG WORKER_IMAGE=pi-bridge-worker:local
 FROM ${WORKER_IMAGE} AS rpc
 ARG TEST_RUN
 LABEL dev.praml.pi-bridge.test=${TEST_RUN}

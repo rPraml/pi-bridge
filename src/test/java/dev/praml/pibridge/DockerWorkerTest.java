@@ -1,6 +1,7 @@
 package dev.praml.pibridge;
 
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.PrintStream;
 import java.net.StandardProtocolFamily;
 import java.net.UnixDomainSocketAddress;
@@ -17,6 +18,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 
 import static dev.praml.pibridge.TaskQueue.State.INTERRUPTED;
@@ -49,7 +51,8 @@ class DockerWorkerTest {
             server.bind(UnixDomainSocketAddress.of(socket));
         }
         auth = file("auth.json", "{}", "rw-------");
-        env.put("PI_BRIDGE_DOCKER_SOCKET", socket.toString());
+        Path alias = Files.createSymbolicLink(temp.resolve("socket-alias"), socket);
+        env.put("PI_BRIDGE_DOCKER_SOCKET", alias.toString());
         env.put("PI_BRIDGE_DOCKER_AUTH_FILE", auth.toString());
         imageMetadata = "sha256:" + ID + " " + Files.getAttribute(auth, "unix:uid") + ":12345 null";
         docker = file("docker", """
@@ -58,10 +61,17 @@ class DockerWorkerTest {
                 cd "$(dirname "$0")"
                 printf '%%s\\n' "$*" >> calls
                 [ "$1" = --config ] && [ "$2" = /dev/null ] && [ "$3" = --host ] || exit 1
+                [ "$4" = "unix://$(pwd -P)/docker.sock" ] || exit 1
+                [ -z "${HOME+x}${DOCKER_HOST+x}${DOCKER_CONTEXT+x}${DOCKER_API_VERSION+x}" ] || exit 1
                 shift 4
                 case "$1" in
-                    info) cat engine ;;
-                    image) cat image ;;
+                    info)
+                        if [ -f stallInfo ]; then exec /bin/sleep 60; fi
+                        cat engine ;;
+                    image)
+                        if [ -f failImage ]; then echo 'synthetic-untrusted-stderr' >&2; exit 7; fi
+                        # Docker 29 omits Volumes when unset; dotted lookup would fail at template evaluation.
+                        case "$4" in *'index .Config "Volumes"'*) cat image ;; *) exit 1 ;; esac ;;
                     ps) [ ! -f containers ] || cat containers ;;
                     create)
                         if [ -f failCreate ]; then exit 1; fi
@@ -169,22 +179,39 @@ class DockerWorkerTest {
     void rejectsUnusableEngineImageAndMalformedRecoveryResults() throws Exception {
         String rootless = ENGINE.replace("null", "[\"name=rootless\"]");
         String userns = rootless.replace("rootless", "userns");
-        String noSwap = "test-engine true false true true null";
-        for (String bad : List.of("", ENGINE.replace("test-engine", "bad/id"), noSwap, rootless, userns)) {
-            Files.writeString(temp.resolve("engine"), bad);
-            assertThrows(java.io.IOException.class, () -> worker().prepare(queue));
+        for (String bad : List.of("", ENGINE.replace("test-engine", "bad/id"))) {
+            refuses("engine metadata", "engine", bad);
+        }
+        String[] limits = {"memory", "swap", "CPU quota", "PID"};
+        for (int i = 0; i < limits.length; i++) {
+            String[] fields = ENGINE.split(" ");
+            fields[i + 1] = "false";
+            refuses(limits[i] + " limits", "engine", String.join(" ", fields));
+        }
+        for (String bad : List.of(rootless, userns)) {
+            refuses("rootless mode or user namespace remapping", "engine", bad);
         }
         Files.writeString(temp.resolve("engine"), ENGINE);
-        Files.writeString(temp.resolve("containers"), "not a container id");
-        assertThrows(java.io.IOException.class, () -> worker().prepare(queue));
+        refuses("Docker ps returned invalid container IDs", "containers", "not a container id");
+        Files.delete(temp.resolve("containers"));
+        Files.writeString(temp.resolve("containers"), ID);
+        var failRemove = Files.createFile(temp.resolve("failRemove"));
+        assertTrue(failureMessage(() -> worker().prepare(queue)).contains("Docker rm"));
+        Files.delete(failRemove);
         Files.delete(temp.resolve("containers"));
         String prefix = imageMetadata.replace("sha256:", "other:");
         String volume = imageMetadata.replace("null", "{\"/host\":{}}");
         String rootUser = "sha256:" + ID + " 0:0 null";
-        for (String bad : List.of("", "other " + imageMetadata, prefix, "sha256:abc 123:123 null", rootUser, volume)) {
-            Files.writeString(temp.resolve("image"), bad);
-            assertThrows(java.io.IOException.class, () -> worker().prepare(queue));
+        for (String bad : List.of("", "other " + imageMetadata, prefix, "sha256:abc 123:123 null")) {
+            refuses("invalid image metadata", "image", bad);
         }
+        refuses("numeric non-root USER", "image", rootUser);
+        refuses("numeric non-root USER", "image", "sha256:" + ID + "  null");
+        refuses("must not declare VOLUME mounts", "image", volume);
+        int otherUid = (Integer) Files.getAttribute(auth, "unix:uid") + 1;
+        refuses("owner UID must match", "image", "sha256:" + ID + " " + otherUid + ":12345 null");
+        Files.writeString(temp.resolve("image"), imageMetadata.replace("null", "{}"));
+        worker().prepare(queue);
         assertFalse(Files.readString(temp.resolve("calls")).contains("create --name"));
     }
 
@@ -194,7 +221,7 @@ class DockerWorkerTest {
         worker.prepare(queue);
         var task = claim("bad-source");
         Files.setPosixFilePermissions(auth, fromString("rw-r--r--"));
-        assertThrows(java.io.IOException.class, () -> worker.run(task));
+        assertTrue(failureMessage(() -> worker.run(task)).contains("permissions must be 0600"));
         Files.setPosixFilePermissions(auth, fromString("r--------"));
         assertThrows(java.io.IOException.class, () -> worker.run(task));
         Files.setPosixFilePermissions(auth, fromString("rw-------"));
@@ -216,6 +243,21 @@ class DockerWorkerTest {
     }
 
     @Test
+    void reportsControlFailuresWithoutForwardingDockerOutput() throws Exception {
+        var missing = DockerWorker.configure("worker:test", env, "5", temp.resolve("synthetic-path"));
+        var missingMessage = failureMessage(() -> missing.prepare(queue));
+        assertTrue(missingMessage.contains("/usr/bin/docker is installed and executable"));
+        assertFalse(missingMessage.contains("synthetic-path"));
+        Files.createFile(temp.resolve("failImage"));
+        var inspectMessage = failureMessage(() -> worker().prepare(queue));
+        assertTrue(inspectMessage.contains("Docker image inspect exited with code 7"));
+        assertFalse(inspectMessage.contains("synthetic-untrusted-stderr"));
+        Files.createFile(temp.resolve("stallInfo"));
+        assertTrue(failureMessage(() -> worker().prepare(queue)).contains("Docker info timed out after 4 seconds"));
+        assertFalse(Files.readString(temp.resolve("calls")).contains("create --name"));
+    }
+
+    @Test
     void rejectsInvalidOptions() throws Exception {
         for (String image : new String[]{"--privileged", "two words"}) {
             assertThrows(IllegalArgumentException.class, () -> DockerWorker.configure(image, env, "1", docker));
@@ -231,7 +273,25 @@ class DockerWorkerTest {
         invalid("PI_BRIDGE_DOCKER_NETWORK", "host");
         invalid("PI_BRIDGE_DOCKER_MODEL", "--unexpected");
         var missingAuth = Map.of("PI_BRIDGE_DOCKER_SOCKET", env.getOrDefault("PI_BRIDGE_DOCKER_SOCKET", ""));
-        assertThrows(IllegalArgumentException.class, () -> DockerWorker.configure("worker", missingAuth, "1", docker));
+        var err = new ByteArrayOutputStream();
+        var options = new HashMap<>(missingAuth);
+        options.put("PI_BRIDGE_DOCKER_AUTH_FILE", "synthetic-private-path");
+        String[] args = {"worker", "docker", "unused", "worker"};
+        var log = new PrintStream(err, true, StandardCharsets.UTF_8);
+        assertEquals(2, QueueCli.run(args, options, InputStream.nullInputStream(), System.out, log));
+        assertTrue(err.toString(StandardCharsets.UTF_8).contains("PI_BRIDGE_DOCKER_AUTH_FILE must be a normalized absolute file path"));
+        assertFalse(err.toString(StandardCharsets.UTF_8).contains("synthetic-private-path"));
+        invalid("PI_BRIDGE_DOCKER_SOCKET", temp.resolve("missing.sock").toString());
+    }
+
+    private void refuses(String message, String name, String value) throws Exception {
+        Files.writeString(temp.resolve(name), value);
+        String failure = failureMessage(() -> worker().prepare(queue));
+        assertTrue(failure.contains(message), failure);
+    }
+
+    private static String failureMessage(Executable action) {
+        return Objects.requireNonNull(assertThrows(DockerWorker.Failure.class, action).getMessage());
     }
 
     private void invalid(String name, String value) {

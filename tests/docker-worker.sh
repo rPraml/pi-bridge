@@ -120,6 +120,10 @@ expect() {
         if jq -e '.task.state | test("^(FAILED|CANCELLED|INTERRUPTED|SUCCEEDED)$")' <<<"$status" >/dev/null; then
             break
         fi
+        if [[ -n "$worker_pid" ]] && ! kill -0 "$worker_pid" 2>/dev/null; then
+            echo 'Docker worker exited before reaching the expected task state' >&2
+            break
+        fi
         sleep .15
     done
     printf 'Expected %s; last status: %s\n' "$3" "$status" >&2

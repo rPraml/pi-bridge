@@ -48,12 +48,7 @@ final class LocalWorker {
             if (docker == null) {
                 queue.dockerScope(null);
             } else {
-                try {
-                    docker.prepare(queue);
-                } catch (IOException e) {
-                    err.println("pi-bridge: Docker preflight or recovery failed; check the daemon, resource limits, image and credentials");
-                    throw e;
-                }
+                docker.prepare(queue);
             }
             queue.recover();
             boolean graceful = false;
@@ -144,6 +139,9 @@ final class LocalWorker {
             }
             boolean suppressedCleanup = PiExecution.reportCleanup(e, err);
             return TaskQueue.Outcome.failure(e.kind.name(), e.kind == CLEANUP || suppressedCleanup);
+        } catch (DockerWorker.Failure e) {
+            err.println("pi-bridge: " + e.getMessage());
+            return TaskQueue.Outcome.failure("DOCKER_START", false);
         } catch (IOException | SecurityException e) {
             err.println(docker == null ? "pi-bridge: local workspace setup or cleanup failed" : "pi-bridge: Docker attempt setup failed");
             return TaskQueue.Outcome.failure(docker == null ? "WORKSPACE" : "DOCKER_START", PiExecution.reportCleanup(e, err));

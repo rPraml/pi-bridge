@@ -1,6 +1,7 @@
 package dev.praml.pibridge;
 
 import java.io.IOException;
+import java.io.Serial;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,6 +33,25 @@ final class DockerWorker {
     private static final Pattern ID = Pattern.compile("[0-9a-f]{64}");
     private static final Pattern USER = Pattern.compile("[1-9][0-9]{0,9}:[1-9][0-9]{0,9}");
     private static final Pattern MODEL = Pattern.compile("[a-zA-Z0-9][a-zA-Z0-9_./:@+-]{0,255}");
+
+    // Only bridge-owned messages from these exceptions may be printed by the CLI.
+    static final class InvalidOptions extends IllegalArgumentException {
+        @Serial
+        private static final long serialVersionUID = 1L;
+
+        InvalidOptions(String message) {
+            super(message);
+        }
+    }
+
+    static final class Failure extends IOException {
+        @Serial
+        private static final long serialVersionUID = 1L;
+
+        Failure(String message) {
+            super(message);
+        }
+    }
 
     private final Path executable;
     private final Path socket;
@@ -67,54 +87,84 @@ final class DockerWorker {
         this.network = network;
     }
 
-    static DockerWorker configure(String image, Map<String, String> env, String seconds) throws IOException {
+    static DockerWorker configure(String image, Map<String, String> env, String seconds) {
         return configure(image, env, seconds, Path.of("/usr/bin/docker"));
     }
 
-    static DockerWorker configure(String image, Map<String, String> env, String seconds, Path executable) throws IOException {
-        Path socket = absolute(env.getOrDefault("PI_BRIDGE_DOCKER_SOCKET", "/run/docker.sock")).toRealPath();
-        if ((mode(socket) & 0170000) != 0140000) {
-            throw new IllegalArgumentException();
-        }
-        Path auth = absolute(env.get("PI_BRIDGE_DOCKER_AUTH_FILE"));
+    static DockerWorker configure(String image, Map<String, String> env, String seconds, Path executable) {
+        Path socket = resolveSocket(absolute("PI_BRIDGE_DOCKER_SOCKET", env.getOrDefault("PI_BRIDGE_DOCKER_SOCKET", "/run/docker.sock")));
+        Path auth = absolute("PI_BRIDGE_DOCKER_AUTH_FILE", env.get("PI_BRIDGE_DOCKER_AUTH_FILE"));
         String sshKey = env.get("PI_BRIDGE_DOCKER_SSH_KEY");
         String hosts = env.get("PI_BRIDGE_DOCKER_KNOWN_HOSTS");
         String model = env.get("PI_BRIDGE_DOCKER_MODEL");
         String network = env.getOrDefault("PI_BRIDGE_DOCKER_NETWORK", "bridge");
-        if (!IMAGE.matcher(image).matches() || !"auth.json".equals(auth
-                .getFileName()
-                .toString()) || (sshKey == null) != (hosts == null) || (model != null && !MODEL
-                .matcher(model)
-                .matches()) || !("bridge".equals(network) || "none".equals(network))) {
-            throw new IllegalArgumentException();
+        if (!IMAGE.matcher(image).matches()) {
+            throw new InvalidOptions("Docker worker requires a valid local image reference");
         }
-        Path keyPath = sshKey == null ? null : absolute(sshKey);
-        Path hostsPath = hosts == null ? null : absolute(hosts);
-        return new DockerWorker(executable, socket, image, PiExecution.timeout(seconds), auth, keyPath, hostsPath, model, network);
+        if (!"auth.json".equals(auth.getFileName().toString())) {
+            throw new InvalidOptions("PI_BRIDGE_DOCKER_AUTH_FILE must point to a file named auth.json");
+        }
+        if ((sshKey == null) != (hosts == null)) {
+            throw new InvalidOptions("set PI_BRIDGE_DOCKER_SSH_KEY and PI_BRIDGE_DOCKER_KNOWN_HOSTS together, or omit both");
+        }
+        if (model != null && !MODEL.matcher(model).matches()) {
+            throw new InvalidOptions("PI_BRIDGE_DOCKER_MODEL must be a valid Pi model selector");
+        }
+        if (!("bridge".equals(network) || "none".equals(network))) {
+            throw new InvalidOptions("PI_BRIDGE_DOCKER_NETWORK must be bridge or none");
+        }
+        Path keyPath = sshKey == null ? null : absolute("PI_BRIDGE_DOCKER_SSH_KEY", sshKey);
+        Path hostsPath = hosts == null ? null : absolute("PI_BRIDGE_DOCKER_KNOWN_HOSTS", hosts);
+        Duration timeout;
+        try {
+            timeout = PiExecution.timeout(seconds);
+        } catch (IllegalArgumentException e) {
+            throw new InvalidOptions("Docker worker task timeout must be an integer from 1 to 300 seconds");
+        }
+        return new DockerWorker(executable, socket, image, timeout, auth, keyPath, hostsPath, model, network);
+    }
+
+    private static Path resolveSocket(Path configured) {
+        try {
+            Path socket = configured.toRealPath();
+            if (((Integer) Files.getAttribute(socket, "unix:mode") & 0170000) != 0140000) {
+                throw new InvalidOptions("PI_BRIDGE_DOCKER_SOCKET must point to a local Unix socket");
+            }
+            return socket;
+        } catch (IOException | SecurityException | UnsupportedOperationException e) {
+            throw new InvalidOptions("cannot resolve PI_BRIDGE_DOCKER_SOCKET; check that the local socket exists and is accessible");
+        }
     }
 
     void prepare(TaskQueue queue) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
         String format = "{{.ID}} {{.MemoryLimit}} {{.SwapLimit}} {{.CPUCfsQuota}} {{.PidsLimit}} {{json .SecurityOptions}}";
         String[] engine = control("info", "--format", format).split(" ", 6);
         if (engine.length != 6 || !engine[0].matches("[a-zA-Z0-9_:-]{1,128}")) {
-            throw new IOException();
+            throw new Failure("Docker info returned invalid engine metadata; check Docker CLI and daemon compatibility");
         }
         scope = Objects.requireNonNull(queue.dockerScope(new TaskQueue.DockerEndpoint(engine[0], socket.toString()))).toString();
         sweep();
         // Clean up even if a subsequent launch prerequisite changed since the crash.
-        if (!List
-                .of(engine)
-                .subList(1, 5)
-                .stream()
-                .allMatch("true"::equals) || engine[5].contains("name=rootless") || engine[5].contains("name=userns")) {
-            throw new IOException();
+        var limits = List.of("memory", "swap", "CPU quota", "PID");
+        for (int i = 0; i < limits.size(); i++) {
+            if (!"true".equals(engine[i + 1])) {
+                throw new Failure("Docker info did not confirm " + limits.get(i) + " limits; select a daemon with this cgroup limit");
+            }
         }
-        String imageFormat = "{{.Id}} {{.Config.User}} {{json .Config.Volumes}}";
-        String[] metadata = control("image", "inspect", "--format", imageFormat, "--", image).split(" ", -1);
-        if (metadata.length != 3 || !metadata[0].startsWith("sha256:") || !ID.matcher(metadata[0].substring(7)).matches() || !USER
-                .matcher(metadata[1])
-                .matches() || !("null".equals(metadata[2]) || "{}".equals(metadata[2]))) {
-            throw new IOException();
+        if (engine[5].contains("name=rootless") || engine[5].contains("name=userns")) {
+            throw new Failure("Docker worker requires a daemon without rootless mode or user namespace remapping for private bind mounts");
+        }
+        // Newer engines can omit unset config keys. Unlike field access, index returns nil for an absent map key.
+        String imageFormat = "{{.Id}} {{with index .Config \"User\"}}{{.}}{{end}} {{json (index .Config \"Volumes\")}}";
+        String[] metadata = control("image", "inspect", "--format", imageFormat, "--", image).split(" ", 3);
+        if (metadata.length != 3 || !metadata[0].startsWith("sha256:") || !ID.matcher(metadata[0].substring(7)).matches()) {
+            throw new Failure("Docker image inspect returned invalid image metadata; check Docker CLI and daemon compatibility");
+        }
+        if (!USER.matcher(metadata[1]).matches()) {
+            throw new Failure("Docker worker image must specify a numeric non-root USER as UID:GID");
+        }
+        if (!("null".equals(metadata[2]) || "{}".equals(metadata[2]))) {
+            throw new Failure("Docker worker image must not declare VOLUME mounts; rebuild without them");
         }
         imageId = metadata[0];
         user = metadata[1];
@@ -220,7 +270,7 @@ final class DockerWorker {
         if (!listing.isEmpty()) {
             var ids = listing.lines().toList();
             if (!ids.stream().allMatch(id -> ID.matcher(id).matches())) {
-                throw new IOException();
+                throw new Failure("Docker ps returned invalid container IDs; check Docker CLI compatibility before recovery");
             }
             var args = new ArrayList<>(List.of("rm", "--force", "--volumes", "--"));
             args.addAll(ids);
@@ -228,42 +278,50 @@ final class DockerWorker {
         }
     }
 
-    private void verifyCredentials() throws IOException {
-        verifyFile(auth, 0600, 07177);
-        if (!Files.isWritable(auth)) {
-            throw new IOException();
-        }
+    private void verifyCredentials() throws Failure {
+        verifyFile("PI_BRIDGE_DOCKER_AUTH_FILE", auth, 0600, 07177, "0600");
         if (key != null && knownHosts != null) {
-            verifyFile(key, 0400, 07177);
-            verifyFile(knownHosts, 0400, 0033);
+            verifyFile("PI_BRIDGE_DOCKER_SSH_KEY", key, 0400, 07177, "0400 or 0600");
+            verifyFile("PI_BRIDGE_DOCKER_KNOWN_HOSTS", knownHosts, 0400, 0033, "owner-readable, with no group/other write or execute bits");
         }
     }
 
-    private void verifyFile(Path file, int required, int forbidden) throws IOException {
-        if (!file.equals(file.toRealPath()) || !Files.isRegularFile(file) || !Files.isReadable(file) || !Integer
-                .valueOf(1)
-                .equals(Files.getAttribute(file, "unix:nlink")) || !user.startsWith(Files.getAttribute(file, "unix:uid") + ":")) {
-            throw new IOException();
-        }
-        int mode = mode(file);
-        if ((mode & required) != required || (mode & forbidden) != 0) {
-            throw new IOException();
+    private void verifyFile(String option, Path file, int required, int forbidden, String permissions) throws Failure {
+        try {
+            if (!file.equals(file.toRealPath())) {
+                throw new Failure(option + " must be a canonical path without symbolic links");
+            }
+            var attributes = Files.readAttributes(file, "unix:mode,uid,nlink");
+            boolean singleLink = Integer.valueOf(1).equals(attributes.get("nlink"));
+            if (!(attributes.get("mode") instanceof Integer mode) || (mode & 0170000) != 0100000 || !singleLink) {
+                throw new Failure(option + " must be a regular file with exactly one hard link");
+            }
+            if (!user.startsWith(attributes.get("uid") + ":")) {
+                throw new Failure(option + " owner UID must match the Docker image USER UID");
+            }
+            if ((mode & required) != required || (mode & forbidden) != 0) {
+                throw new Failure(option + " permissions must be " + permissions);
+            }
+            boolean needsWrite = (required & 0200) != 0;
+            if (!Files.isReadable(file) || (needsWrite && !Files.isWritable(file))) {
+                String access = needsWrite ? "readable and writable" : "readable";
+                throw new Failure(option + " must be " + access + " by the bridge account; check filesystem access");
+            }
+        } catch (Failure e) {
+            throw e;
+        } catch (IOException | SecurityException | UnsupportedOperationException e) {
+            throw new Failure("cannot inspect " + option + "; check that the file exists and its parent directories are accessible");
         }
     }
 
-    private static Path absolute(@Nullable String value) {
-        if (value == null || value.chars().anyMatch(ch -> ch == ',' || ch == '"' || Character.isISOControl(ch))) {
-            throw new IllegalArgumentException();
+    private static Path absolute(String option, @Nullable String value) {
+        if (value != null && value.chars().noneMatch(ch -> ch == ',' || ch == '"' || Character.isISOControl(ch))) {
+            Path path = Path.of(value);
+            if (path.isAbsolute() && path.equals(path.normalize()) && path.getParent() != null) {
+                return path;
+            }
         }
-        Path path = Path.of(value);
-        if (!path.isAbsolute() || !path.equals(path.normalize()) || path.getParent() == null) {
-            throw new IllegalArgumentException();
-        }
-        return path;
-    }
-
-    private static int mode(Path file) throws IOException {
-        return (Integer) Files.getAttribute(file, "unix:mode");
+        throw new InvalidOptions(option + " must be a normalized absolute file path without commas, quotes or control characters");
     }
 
     private ProcessBuilder command(String... args) {
@@ -279,11 +337,24 @@ final class DockerWorker {
         return Math.max(0, until - System.nanoTime());
     }
 
-    private String control(String... args) throws IOException {
-        Process process = command(args)
-                .redirectInput(ProcessBuilder.Redirect.from(Path.of("/dev/null").toFile()))
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
-                .start();
+    private String control(String... args) throws Failure {
+        String operation = switch (args[0]) {
+            case "info" -> "Docker info";
+            case "image" -> "Docker image inspect";
+            case "ps" -> "Docker ps (queue recovery)";
+            case "rm" -> "Docker rm (container cleanup)";
+            case "create" -> "Docker create";
+            default -> throw new IllegalStateException();
+        };
+        Process process;
+        try {
+            process = command(args)
+                    .redirectInput(ProcessBuilder.Redirect.from(Path.of("/dev/null").toFile()))
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+        } catch (IOException | SecurityException e) {
+            throw new Failure("cannot launch the Docker CLI; check that /usr/bin/docker is installed and executable");
+        }
         var output = new FutureTask<>(() -> process.getInputStream().readNBytes(CONTROL_LIMIT + 1));
         Thread reader = Thread.ofVirtual().name("docker-control").start(output);
         long until = System.nanoTime() + CONTROL_TIMEOUT.toNanos();
@@ -292,21 +363,32 @@ final class DockerWorker {
         try {
             while (System.nanoTime() < until) {
                 try {
-                    if (!process.waitFor(remaining(until), TimeUnit.NANOSECONDS) || !reader.join(Duration.ofNanos(remaining(until)))) {
+                    if (!reader.join(Duration.ofNanos(remaining(until)))) {
                         break;
                     }
                     byte[] bytes = output.resultNow();
-                    if (process.exitValue() != 0 || bytes.length > CONTROL_LIMIT) {
-                        throw new IOException();
+                    if (bytes.length > CONTROL_LIMIT) {
+                        throw new Failure(operation + " exceeded the control output limit; check Docker CLI and daemon compatibility");
+                    }
+                    if (!process.waitFor(remaining(until), TimeUnit.NANOSECONDS)) {
+                        break;
+                    }
+                    if (process.exitValue() != 0) {
+                        String advice = switch (args[0]) {
+                            case "info", "ps", "rm" -> "check the daemon and access to PI_BRIDGE_DOCKER_SOCKET";
+                            case "image" -> "check that the image exists on the selected daemon and the CLI supports its metadata";
+                            default -> "check the daemon and worker image";
+                        };
+                        throw new Failure(operation + " exited with code " + process.exitValue() + "; " + advice);
                     }
                     return new String(bytes, StandardCharsets.UTF_8).strip();
                 } catch (InterruptedException e) {
                     interrupted = true;
                 } catch (IllegalStateException e) {
-                    throw new IOException();
+                    throw new Failure(operation + " output could not be read; check the Docker CLI");
                 }
             }
-            throw new IOException();
+            throw new Failure(operation + " timed out after " + CONTROL_TIMEOUT.toSeconds() + " seconds; check daemon responsiveness");
         } finally {
             process.destroyForcibly();
             if (interrupted) {

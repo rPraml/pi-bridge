@@ -57,10 +57,13 @@ final class QueueCli {
                 default -> throw new IllegalArgumentException();
             }
             return 0;
+        } catch (DockerWorker.InvalidOptions e) {
+            err.println("pi-bridge: " + e.getMessage());
+            return 2;
         } catch (IllegalArgumentException e) {
             err.println("pi-bridge: invalid queue or worker options, task ID, idempotency key or prompt input (see --help)");
             return 2;
-        } catch (TaskQueue.Refusal e) {
+        } catch (TaskQueue.Refusal | DockerWorker.Failure e) {
             err.println("pi-bridge: " + e.getMessage());
             return 1;
         } catch (InterruptedException e) {
@@ -82,12 +85,7 @@ final class QueueCli {
         require(args.length >= 4 && args.length <= 6);
         if ("docker".equals(args[1])) {
             require(args.length <= 5);
-            DockerWorker docker;
-            try {
-                docker = DockerWorker.configure(args[3], env, args.length == 5 ? args[4] : "30");
-            } catch (IOException e) {
-                throw new IllegalArgumentException();
-            }
+            var docker = DockerWorker.configure(args[3], env, args.length == 5 ? args[4] : "30");
             new LocalWorker(docker, err).run(new QueueDatabase(Path.of(args[2])));
             return;
         }
