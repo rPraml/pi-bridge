@@ -1,4 +1,5 @@
 *
 !fixture.Dockerfile
 !fixture-pi.mjs
+!parent-1.pom
 !serve-test-repository

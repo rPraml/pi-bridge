@@ -2,6 +2,7 @@ package dev.praml.pibridge;
 
 import java.io.IOException;
 import java.io.Serial;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -26,7 +27,8 @@ final class TaskQueue {
     static final int TASK_LIMIT = 1_000;
     static final int PAGE_SIZE = 100;
     static final int RESULT_LIMIT = 256 * 1024;
-    private static final int SCHEMA_VERSION = 4;
+    static final int VERIFICATION_OUTPUT_LIMIT = 64 * 1024;
+    private static final int SCHEMA_VERSION = 5;
     private static final String COLUMNS = "id, retry_of, state, created_at, updated_at";
 
     enum State {
@@ -43,23 +45,28 @@ final class TaskQueue {
     record Event(@Nullable State from, State to, String reason, String at) {
     }
 
-    record Status(Task task, @Nullable JsonNode result, List<Event> audit) {
+    record Status(Task task, @Nullable JsonNode result, List<Event> audit, @Nullable String verificationOutput) {
     }
 
     record Claim(UUID id, String owner, String prompt) {
     }
 
-    record Outcome(State state, String reason, @Nullable String result, boolean cleanupFailed) {
+    record Outcome(State state, String reason, @Nullable String result, boolean cleanupFailed, @Nullable ByteBuffer verificationOutput) {
         static Outcome success(JsonNode value) {
             byte[] data = JSON.writeValueAsBytes(value);
             if (data.length > RESULT_LIMIT) {
                 return failure("OUTPUT_LIMIT", false);
             }
-            return new Outcome(State.SUCCEEDED, "COMPLETED", new String(data, StandardCharsets.UTF_8), false);
+            return new Outcome(State.SUCCEEDED, "COMPLETED", new String(data, StandardCharsets.UTF_8), false, null);
         }
 
         static Outcome failure(String reason, boolean cleanupFailed) {
-            return new Outcome(State.FAILED, reason, null, cleanupFailed);
+            return new Outcome(State.FAILED, reason, null, cleanupFailed, null);
+        }
+
+        static Outcome verificationFailure(String reason, byte[] output) {
+            var tail = output.length == 0 ? null : ByteBuffer.wrap(output).asReadOnlyBuffer();
+            return new Outcome(State.FAILED, reason, null, false, tail);
         }
     }
 
@@ -163,7 +170,14 @@ final class TaskQueue {
                                 observer INTEGER NOT NULL, base TEXT NOT NULL, base_commit TEXT NOT NULL, commit_sha TEXT NOT NULL
                             ) STRICT
                             """);
-                    sql.executeUpdate("PRAGMA user_version = 4");
+                }
+                if (version >= 0 && version < 5) {
+                    sql.executeUpdate("""
+                            ALTER TABLE tasks ADD COLUMN verification_output BLOB
+                            CHECK (verification_output IS NULL OR
+                                (github = 1 AND state = 'FAILED' AND length(verification_output) <= %d))
+                            """.formatted(VERIFICATION_OUTPUT_LIMIT));
+                    sql.executeUpdate("PRAGMA user_version = 5");
                 } else if (version != SCHEMA_VERSION) {
                     throw Refusal.Kind.SCHEMA.error();
                 }
@@ -253,16 +267,23 @@ final class TaskQueue {
     }
 
     Status status(UUID id) throws SQLException, Refusal {
+        return status(id, false);
+    }
+
+    Status status(UUID id, boolean showVerificationOutput) throws SQLException, Refusal {
         return transaction(false, connection -> {
             Task task;
             @Nullable String data;
-            String details = "SELECT " + COLUMNS + ", result FROM tasks WHERE id = ?";
+            byte @Nullable [] output;
+            String fields = showVerificationOutput ? ", result, verification_output" : ", result";
+            String details = "SELECT " + COLUMNS + fields + " FROM tasks WHERE id = ?";
             try (var query = sql(connection, details, id.toString()); var rows = query.executeQuery()) {
                 if (!rows.next()) {
                     throw Refusal.Kind.UNKNOWN_TASK.error();
                 }
                 task = task(rows);
                 data = rows.getString("result");
+                output = showVerificationOutput ? rows.getBytes("verification_output") : null;
             }
             var events = new ArrayList<Event>();
             String history = "SELECT from_state, to_state, reason, at FROM audit WHERE task_id = ? ORDER BY event_id";
@@ -273,7 +294,8 @@ final class TaskQueue {
                     events.add(new Event(from == null ? null : State.valueOf(from), to, rows.getString(3), rows.getString(4)));
                 }
             }
-            return new Status(task, data == null ? null : JSON.readTree(data), events);
+            String verification = output == null ? null : new String(output, StandardCharsets.UTF_8);
+            return new Status(task, data == null ? null : JSON.readTree(data), events, verification);
         });
     }
 
@@ -406,7 +428,20 @@ final class TaskQueue {
             }
             State state = stopping ? State.INTERRUPTED : outcome.state;
             String reason = (stopping ? "WORKER_STOPPED" : outcome.reason) + cleanup;
-            return transition(connection, claim.id, State.RUNNING, claim.owner, state, null, stopping ? null : outcome.result, reason);
+            if (!transition(connection, claim.id, State.RUNNING, claim.owner, state, null, stopping ? null : outcome.result, reason)) {
+                return false;
+            }
+            if (state == State.FAILED && outcome.verificationOutput != null) {
+                try (var statement = connection.prepareStatement("UPDATE tasks SET verification_output = ? WHERE id = ?")) {
+                    var tail = outcome.verificationOutput.duplicate();
+                    byte[] bytes = new byte[tail.remaining()];
+                    tail.get(bytes);
+                    statement.setBytes(1, bytes);
+                    statement.setString(2, claim.id.toString());
+                    statement.executeUpdate();
+                }
+            }
+            return true;
         });
     }
 

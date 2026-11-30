@@ -41,7 +41,7 @@ Run real Pi smoke tests only with explicit owner approval and without production
 
 ## Supervised GitHub workflow
 
-See [host `gh` setup, comment approvals, exact-digest preview and dispatch](GITHUB.md). Polling never launches Pi. A foreground operator can approve one batch, one base commit, one trusted image and an offline verifier. The bridge runs the coding and verification steps in separate containers, then pushes a new task branch and opens a draft PR from the trusted host. It cannot merge, release or deploy. **Do not enable a real run without explicit owner approval of the repository, model credential exposure and isolation risks.** No unattended execution.
+See [host `gh` setup, comment approvals, exact-digest preview and dispatch](GITHUB.md). Polling never launches Pi. A foreground operator can approve one batch, one base commit, one trusted image and an offline verifier. The GitHub timeout defaults to one hour per container and can be overridden. [Seed a Maven cache in the trusted image](GITHUB.md#offline-maven-verification) to run Maven offline with a fresh private copy in each container. The bridge runs the coding and verification steps in separate containers, then pushes a new task branch and opens a draft PR from the trusted host. It cannot merge, release or deploy. **Do not enable a real run without explicit owner approval of the repository, model credential exposure and isolation risks.** No unattended execution.
 
 ## Local queue
 
@@ -122,7 +122,7 @@ Each container uses a private PID namespace, init, a read-only image, no extra c
 
 ### Test on a disposable Docker daemon
 
-After `mvn -B -ntp clean verify`, run `bash tests/docker-worker.sh` (or pass `target/pi-bridge` after the native build) (requires Docker access, `jq`, `python3`, and `ssh-keygen`). The suite builds the actual worker, probes real Pi RPC startup without a model call, and uses generated SSH keys, a synthetic refresh through Pi's auth storage, and a local test SSH server. It exercises mount and network boundaries, denied repo/key/host cases, cache/workspace lifetimes, resource flags, cancellation, deadline and hard-kill recovery. The same suite runs supervised GitHub dispatch with real Docker containers and a local fixture Git remote: it checks exact digest and base, isolation, verification failure, blocked paths, cancellation, branch collisions, and read-only reconciliation after uncertain writes. Neither suite uses real provider/GitHub credentials or publishes images.
+After `mvn -B -ntp clean verify`, run `bash tests/docker-worker.sh` (or pass `target/pi-bridge` after the native build) (requires Docker access, `jq`, `python3`, and `ssh-keygen`). The suite builds the actual worker, probes real Pi RPC startup without a model call, and uses generated SSH keys, a synthetic refresh through Pi's auth storage, and a local test SSH server. It exercises mount and network boundaries, denied repo/key/host cases, cache/workspace lifetimes, resource flags, cancellation, deadline and hard-kill recovery. The same suite runs supervised GitHub dispatch with real Docker containers and a local fixture Git remote: it checks exact digest and base, isolation, offline Maven seed integrity, bounded local verifier diagnostics and timeout, blocked paths, cancellation, branch collisions, and read-only reconciliation after uncertain writes. Neither suite uses real provider/GitHub credentials or publishes images.
 
 ## Protocol and limits
 

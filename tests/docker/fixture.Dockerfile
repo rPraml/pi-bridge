@@ -7,6 +7,7 @@ ARG WORKER_GID
 USER 0:0
 RUN mv /usr/local/bin/pi /usr/local/bin/real-pi
 COPY --chmod=0555 fixture-pi.mjs /usr/local/bin/pi
+COPY --chown=${WORKER_UID}:${WORKER_GID} parent-1.pom /opt/pi-bridge/maven-seed/fixture/parent/1/parent-1.pom
 USER ${WORKER_UID}:${WORKER_GID}
 
 FROM ${WORKER_IMAGE} AS ssh

@@ -11,6 +11,11 @@ case "${1:-}" in
             file:///dispatch-source /workspace >&2
         git -c core.hooksPath=/dev/null checkout --detach "$commit" >&2
         test "$(git rev-parse HEAD)" = "$commit"
+        # The seed belongs to the reviewed read-only image, never a repository or host bind.
+        # Maven can write artifacts, lock files and metadata only to this container's tmpfs.
+        if [ -d /opt/pi-bridge/maven-seed ]; then
+            cp -R --no-preserve=mode,ownership /opt/pi-bridge/maven-seed/. /maven-local/ >&2
+        fi
         if [ "$mode" = --bridge-test ]; then
             exec "$@"
         fi

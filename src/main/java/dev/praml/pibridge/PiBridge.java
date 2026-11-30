@@ -19,14 +19,15 @@ public final class PiBridge {
             Usage: java -jar pi-bridge-0.0.5-SNAPSHOT.jar state|prompt /absolute/path/to/pi [timeout-seconds]
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar submit /absolute/queue-dir idempotency-key < prompt.txt
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar list /absolute/queue-dir [before-task-id]
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar status|cancel /absolute/queue-dir task-id
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar status /absolute/queue-dir task-id [--verification-output]
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar cancel /absolute/queue-dir task-id
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar retry /absolute/queue-dir task-id new-idempotency-key
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar worker run /absolute/queue-dir /absolute/pi [timeout-seconds] [concurrency]
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar worker docker /absolute/queue-dir image [timeout-seconds]
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar github poll config.yaml /absolute/queue-dir [--once]
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar github preview config.yaml /absolute/queue-dir owner/repo thread
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar github run config.yaml /absolute/queue-dir owner/repo thread
-                       digest base-sha image timeout-seconds test-argv-json
+                       digest base-sha image [timeout-seconds] test-argv-json
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar github reconcile config.yaml /absolute/queue-dir task-id
             Queue commands use SQLite JNI; use --enable-native-access=ALL-UNNAMED before -jar.""";
 

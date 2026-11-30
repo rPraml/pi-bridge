@@ -59,14 +59,23 @@ match args[0]:
         binds = {d["target"]: d["source"] for m in mounts
                  if (d := dict(field.split("=", 1) for field in m.split(",") if "=" in field))["type"] == "bind"}
         source = binds["/dispatch-source"]
+        assert "--read-only" in create and "/cache" not in str(create)
+        assert any(a.startswith("/maven-local:rw,nosuid,nodev,exec,size=512m") for a in create)
+        assert "MAVEN_OPTS=-Dmaven.repo.local=/maven-local" in create
         if "--bridge-test" in create:
             assert list(binds) == ["/dispatch-source"] and value("--network", create) == "none"
             commit, script, check = create[create.index("--bridge-test") + 1:]
             assert script == "./verify.sh" and git("show", f"{commit}:result.txt", cwd=source) == b"changed\n"
             (root / f"{cid}.started").touch()
             if check == "block":
+                print("SYNTHETIC_VERIFIER_WAITING", flush=True)
                 time.sleep(60)
-            sys.exit(7 if check == "fail" else 0)
+            if check == "fail":
+                print("SYNTHETIC_TRUNCATED_PREFIX" + "x" * 100000 + "SYNTHETIC_VERIFIER_STDOUT", flush=True)
+                print("SYNTHETIC_VERIFIER_STDERR\x1b", file=sys.stderr, flush=True)
+                sys.exit(7)
+            print("SYNTHETIC_SUCCESS_OUTPUT")
+            sys.exit(0)
         commit = value("--bridge-code", create)
         request = json.loads(sys.stdin.readline())
         assert request["type"] == "prompt"

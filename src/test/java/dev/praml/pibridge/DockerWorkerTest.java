@@ -9,6 +9,7 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -94,6 +95,17 @@ class DockerWorkerTest {
         Files.writeString(temp.resolve("image"), imageMetadata);
         db = new QueueDatabase(temp.resolve("queue"));
         queue = new TaskQueue(db);
+    }
+
+    @Test
+    void githubTimeoutDefaultsToOneHourAndKeepsLocalLimits() {
+        assertEquals(Duration.ofHours(1), DockerWorker.githubTimeout(null));
+        assertEquals(Duration.ofSeconds(1), DockerWorker.githubTimeout("1"));
+        assertEquals(Duration.ofHours(2), DockerWorker.githubTimeout("7200"));
+        for (String invalid : List.of("0", "7201", "-1", "", "many", "99999999999")) {
+            assertThrows(DockerWorker.InvalidOptions.class, () -> DockerWorker.githubTimeout(invalid));
+        }
+        assertThrows(DockerWorker.InvalidOptions.class, () -> DockerWorker.configure("test:local", env, "301", docker));
     }
 
     @Test

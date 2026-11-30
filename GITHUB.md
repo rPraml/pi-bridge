@@ -78,21 +78,51 @@ Use a **dedicated GitHub queue**, the existing `pi-agent` Linux account, its sav
 
 **Before approving a pilot:** Review and bound worker egress (Docker bridge alone does not isolate the host or LAN), cap daemon disk and provider spending, keep the host and Docker/Git patched, and verify that the target repository's workflows and integrations cannot deploy, leak CI secrets or act with privileged tokens on pushes to `pi-bridge/**` and generated draft PRs. Protect the default branch and require human review. Draft PRs and protected paths alone do not sandbox existing GitHub Actions. Run only on a trusted, owner-approved repository, not a public submission service.
 
-After approval, review the full preview and current default-branch SHA, and select the image and verifier argument vector yourself. The verifier command is not derived from comments or model output. Use dependencies baked into the trusted image or tests that work offline; the verifier has no network, auth or persistent cache. For a Maven project, for example, a trusted image executable could copy prepared dependencies to `/tmp/maven` before invoking Maven offline.
+After approval, review the full preview and current default-branch SHA, and select the image and verifier argument vector yourself. The verifier command is not derived from comments or model output. The verifier has no network, auth or persistent writable cache. For Maven, [prepare a dependency seed](#offline-maven-verification) and select the seeded image.
 
 ```sh
 # Use actual validated values for digest and base. Set the acknowledgement per invocation, not globally.
 PI_BRIDGE_GITHUB_ACCEPT_RISK=owner-approved \
 PI_BRIDGE_GITHUB_AUTH_FILE=/private/disposable/auth.json \
   bridge github run "$config" "$queue" owner-a/example 42 "$digest" "$base" \
-    pi-bridge-worker:local 120 '["./scripts/verify-offline"]'
-# Respond to a failure, lost response or unexpected shutdown with read-only reconciliation:
+    pi-bridge-worker:local '["./scripts/verify-offline"]'
+# On a verifier failure, opt in to viewing potentially sensitive local output:
+bridge status "$queue" "$task_id" --verification-output
+# After a lost publication response or unexpected shutdown, inspect remote effects:
 bridge github reconcile "$config" "$queue" "$task_id"
 ```
 
 - The exact digest authorizes the current comment batch; the separate full 40-hex SHA pins the current default branch. The command accepts default branch names with ASCII letters, digits, dot, underscore and hyphen (no slash), and always targets that branch, including when a source thread is a PR. It does not check out a contributor branch or fork. The test argument is a JSON array of 1–16 strings (up to 1,024 characters encoded), executed as argv in the verifier, not interpolated into a shell. Review tests independently: a green exit status does not prove that the patch is correct or that a repository-provided test actually exercised it.
 - Under the existing worker lock the bridge verifies the bound Docker engine/socket, removes scoped orphans and recovers abandoned claims. The GitHub lock covers revalidation and the atomic claim; it is released before coding. The command doesn't consume the regular backlog, fall back to local Pi, or dispatch a second batch. The poller may still collect later revisions.
-- Host Git shallow-fetches the reviewed branch into a private **bare** scratch repository and never checks out or executes its code. Pi operates in disposable tmpfs on a checkout of the reviewed commit. The only writable host bind is a pre-created patch file. After the coding container is removed the host checks the bounded patch, applies it to a private Git index and constructs one commit. No changes, more than 128 changed paths, a patch larger than 1 MiB, special files, unsupported paths, or changes to `.github`, `.git`, `.gitmodules` or `.gitattributes` are refused. A new container checks out that exact commit and runs the operator's tests with no network or credentials. Both containers use bounded resources, no persistent cache and the same per-container timeout (1–300 seconds); bounded Git/API/cleanup steps take additional time. No submodule initialization or Git LFS support. Git and Docker also cap individual files at 64 MiB in dispatch; cap the host/daemon filesystems separately. A hard kill can leave scratch source/patch files (private `/tmp/pi-bridge-*` directories) as well as a scoped orphan container; confirm removal before cleaning abandoned scratch offline.
+- Host Git shallow-fetches the reviewed branch into a private **bare** scratch repository and never checks out or executes its code. Pi operates in disposable tmpfs on a checkout of the reviewed commit. The only writable host bind is a pre-created patch file. After the coding container is removed the host checks the bounded patch, applies it to a private Git index and constructs one commit. No changes, more than 128 changed paths, a patch larger than 1 MiB, special files, unsupported paths, or changes to `.github`, `.git`, `.gitmodules` or `.gitattributes` are refused. A new container checks out that exact commit and runs the operator's tests with no network or credentials. Both containers use bounded resources and the same per-container timeout, **3,600 seconds by default**. To override it, add an integer from 1 to 7,200 seconds between the image and the test argv. The clock applies independently to coding and verification; each also includes its container checkout and cache initialization. Bounded Docker control, Git, API and cleanup steps take additional time. The longer timeout does not change cancellation or the local worker/RPC limits. No submodule initialization or Git LFS support. Git and Docker also cap individual files at 64 MiB in dispatch; cap the host/daemon filesystems separately. A hard kill can leave scratch source/patch files (private `/tmp/pi-bridge-*` directories) as well as a scoped orphan container; confirm removal before cleaning abandoned scratch offline.
 - Publication starts only after successful verification and cleanup of both containers. Cancellation and the durable publication intent race in SQLite: if cancellation wins, there is no push. Once `GITHUB_PUBLICATION_STARTED` appears in the audit, cancel is a no-op; interruption can leave partial effects. The host checks repository ID/name, login, thread and unchanged default-branch SHA, and pushes only a new `pi-bridge/task-<UUID>` branch with no force, tags or submodule push. A trusted pre-push check requires the remote old object ID to be zero, and Git checks that expectation when creating the ref. Branch transport is slug-addressed, not ID-addressed: a concurrent rename/reassignment or login change at the Git boundary is not atomic with the REST checks. A moved default branch or closed thread can also race PR creation. No merge, release, or deployment is invoked by the bridge.
 - The host validates the published SHA and opens a same-repository draft PR by numeric repository ID. It posts a short bridge-owned link on the source thread after confirming the PR. A notification missing or not confirmed does not make an otherwise confirmed PR fail. `status` contains the result and audit; the task ID is printed as soon as the claim is made. The poller's reactions apply as described above.
+- When a verifier failure settles in the queue, it retains up to the **last 64 KiB** of combined attached stdout and stderr. On timeout it retains the portion drained before the deadline. Nothing is retained on success or cancellation. Use `status --verification-output` as shown above to see the JSON `verificationOutput` field (UTF-8 with replacement for invalid bytes; null if no output was captured). The raw bytes are private SQLite plaintext, subject to normal queue retention. They are never automatically included in terminal logs, ordinary status, a commit, a PR, a thread comment or remote reconciliation. Treat them as untrusted and potentially sensitive; don't render them as raw terminal control sequences or forward them to shared logs.
 - `github reconcile` compares the recorded repository/login and expected commit to current remote branch, PR and notification state. It is **read-only**, safe to repeat and works without the dispatch acknowledgement. It never pushes, completes a missing write, replays a claim, edits a PR or resets a branch. A failed/interrupted task may already have a branch or PR. If anything is missing or inconsistent, inspect the effects as the operator and resolve them manually; don't start a duplicate task. Reconciliation is a current view, not historical proof (refs, PRs and comments can be changed or deleted).
+
+### Offline Maven verification
+
+Build a trusted worker image with a **Maven local repository seed** at `/opt/pi-bridge/maven-seed`. The bridge runs the image with a read-only root filesystem in both stages. At startup each container copies that seed into its own writable `/maven-local` tmpfs, and the worker sets `MAVEN_OPTS=-Dmaven.repo.local=/maven-local`. Maven can write local metadata and artifacts without changing the seed or sharing anything writable with the other stage. The copy is disposable and capped at 512 MiB, counted against the container's existing memory limit. With no seed directory the local repository starts empty.
+
+For example, from a **separately reviewed trusted checkout** with the same Maven version, goals and profiles you intend to verify, populate a clean directory and build a local derived image. Do not warm it using unreviewed task code, a task's cache, or a full host Maven home. Use only artifacts and Maven metadata safe to disclose to both containers. Do not copy Maven settings, credentials or other host files into the context, and do not publish the image.
+
+```sh
+seed=$(mktemp -d)
+# Run the precise goals/profiles needed by your verifier to collect plugins and dependencies.
+mvn -B -ntp -Dmaven.repo.local="$seed/repository" verify
+# Confirm the same goals work offline before selecting the image.
+mvn -o -B -ntp -Dmaven.repo.local="$seed/repository" verify
+du -sh "$seed/repository" # Leave room for build writes in the 512 MiB private cache.
+cat >"$seed/Dockerfile" <<'EOF'
+FROM pi-bridge-worker:local
+ARG WORKER_UID
+ARG WORKER_GID
+COPY --chown=${WORKER_UID}:${WORKER_GID} repository/ /opt/pi-bridge/maven-seed/
+EOF
+docker build --build-arg WORKER_UID="$(id -u)" --build-arg WORKER_GID="$(id -g)" \
+  -t pi-bridge-worker:maven-seeded "$seed"
+# Use image pi-bridge-worker:maven-seeded with verifier argv '["mvn","-o","-B","-ntp","verify"]'.
+rm -rf -- "$seed"
+```
+
+Use the same repository IDs and active profiles during warming and verification; Maven may consider cached artifacts unavailable if their repository IDs differ. Rebuild the seed for newly required dependencies. Missing dependencies fail verification offline; the bridge does not fetch them for the verifier. Projects needing a larger seed, live services, or external test downloads are outside this verifier's limits.

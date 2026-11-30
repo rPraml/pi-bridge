@@ -116,6 +116,18 @@ def smoke(work, server, image, bridge, synthetic):
     repo = work / "seed"
     git("init", "-b", "main", str(repo))
     (repo / "result.txt").write_text("base\n")
+    (repo / "pom.xml").write_text("""<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>fixture</groupId>
+    <artifactId>parent</artifactId>
+    <version>1</version>
+    <relativePath/>
+  </parent>
+  <artifactId>child</artifactId>
+  <packaging>pom</packaging>
+</project>
+""")
     verify = repo / "verify.sh"
     verify.write_text('''#!/bin/sh
 set -eu
@@ -126,10 +138,20 @@ test ! -e /dispatch-auth.json
 test ! -e /pi-agent/auth.json
 test ! -e /run/docker.sock
 test "$(ls /sys/class/net)" = lo
+test ! -e /maven-local/coding-only-marker
+parent=fixture/parent/1/parent-1.pom
+grep -q trusted-image "/maven-local/$parent"
+! (printf poison >> "/opt/pi-bridge/maven-seed/$parent") 2>/dev/null || exit 9
+test -w "/maven-local/$parent"
 case "$1" in
-  ok) ;;
-  fail) exit 7 ;;
-  block) sleep 60 ;;
+  ok) mvn -o -B -ntp validate; printf 'SYNTHETIC_SUCCESS_OUTPUT' ;;
+  fail)
+    printf 'SYNTHETIC_TRUNCATED_PREFIX'
+    head -c 100000 /dev/zero | tr '\\000' x
+    printf 'SYNTHETIC_VERIFIER_STDOUT'
+    printf 'SYNTHETIC_VERIFIER_STDERR\\033' >&2
+    exit 7 ;;
+  block) printf 'SYNTHETIC_VERIFIER_WAITING'; sleep 60 ;;
   *) exit 8 ;;
 esac
 ''')
@@ -172,10 +194,13 @@ esac
 
     def call(*args, expected=0, prompt=None):
         proc = subprocess.run([*bridge, *args], env=env, input=prompt, text=True, capture_output=True, timeout=85)
-        if proc.returncode != expected and proc.stdout and args[:2] == ("github", "run"):
-            task = json.loads(proc.stdout).get("task")
-            if task:
-                raise AssertionError((args, proc.returncode, proc.stderr, status(task)))
+        if args[:2] == ("github", "run"):
+            for marker in ("SYNTHETIC_SUCCESS_OUTPUT", "SYNTHETIC_VERIFIER_", "SYNTHETIC_TRUNCATED_PREFIX"):
+                assert marker not in proc.stdout + proc.stderr
+            if proc.returncode != expected and proc.stdout:
+                task = json.loads(proc.stdout).get("task")
+                if task:
+                    raise AssertionError((args, proc.returncode, proc.stderr, status(task, diagnostics=True)))
         assert proc.returncode == expected, (args, proc.returncode, proc.stdout, proc.stderr)
         return json.loads(proc.stdout) if proc.stdout else None
 
@@ -185,12 +210,14 @@ esac
         server.routes.update({REPO + "/issues/7/comments": [item], REPO + "/issues/comments/" + str(number): item})
         return call("github", "preview", config, queue, "fixture/demo", "7")["digest"]
 
-    def run_args(digest, check="ok", pinned=base):
-        return ("github", "run", config, queue, "fixture/demo", "7", digest, pinned, image, "30",
+    def run_args(digest, check="ok", pinned=base, seconds=None):
+        timeout = () if seconds is None else (seconds,)
+        return ("github", "run", config, queue, "fixture/demo", "7", digest, pinned, image, *timeout,
                 json.dumps(["./verify.sh", check]))
 
-    def status(task):
-        return call("status", queue, task)
+    def status(task, diagnostics=False):
+        flags = ("--verification-output",) if diagnostics else ()
+        return call("status", queue, task, *flags)
 
     def reconcile(task):
         before = (len(server.posts), pushes.read_text())
@@ -211,6 +238,7 @@ esac
     call(*run_args(digest), expected=1)  # disabled by default even when every other argument is valid
     env["PI_BRIDGE_GITHUB_ACCEPT_RISK"] = "owner-approved"
     call(*run_args("0" * 64), expected=1)
+    call(*run_args(digest, seconds="7201"), expected=2)
     call(*run_args(digest)[:-1], "echo not argv", expected=2)
     call(*run_args(digest)[:-1], '["./verify.sh","\\u0000"]', expected=2)
     call(*run_args(digest, pinned="0" * 40), expected=1)
@@ -222,6 +250,7 @@ esac
     assert ok["pullRequest"].endswith("/pull/10") and ok["threadNotified"]
     assert status(backlog)["task"]["state"] == "QUEUED"
     assert status(ok["task"])["result"] == ok
+    assert status(ok["task"], diagnostics=True)["verificationOutput"] is None
     observed = reconcile(ok["task"])
     assert observed["branchPresent"] and observed["threadNotified"] and observed["pullBaseMatchesReviewedCommit"]
     def remote(*args):
@@ -234,9 +263,27 @@ esac
     for comment, check, reason in (("reject symlink", "ok", "GITHUB_PATCH"), ("reject workflow", "ok", "GITHUB_PATCH"),
                                     ("verifier must fail", "fail", "GITHUB_TEST")):
         failed = call(*run_args(setup(comment), check), expected=1)
-        assert failed["state"] == "FAILED" and status(failed["task"])["audit"][-1]["reason"] == reason
+        normal = status(failed["task"])
+        assert failed["state"] == "FAILED" and normal["audit"][-1]["reason"] == reason
+        assert "verificationOutput" not in normal
+        output = status(failed["task"], diagnostics=True)["verificationOutput"]
+        if check == "fail":
+            assert len(output.encode()) == 64 * 1024
+            assert "SYNTHETIC_TRUNCATED_PREFIX" not in output
+            assert "SYNTHETIC_VERIFIER_STDOUT" in output and "SYNTHETIC_VERIFIER_STDERR\x1b" in output
+            with sqlite3.connect(queue / "queue.sqlite") as db:
+                size, = db.execute("SELECT length(verification_output) FROM tasks WHERE id=?", (failed["task"],)).fetchone()
+                assert size == 64 * 1024
+        else:
+            assert output is None
         call("github", "reconcile", config, queue, failed["task"], expected=1)
+
+    timed = call(*run_args(setup("time out in verifier"), "block", seconds="8"), expected=1)["task"]
+    timed_status = status(timed, diagnostics=True)
+    assert timed_status["audit"][-1]["reason"] == "GITHUB_TEST_TIMEOUT"
+    assert "SYNTHETIC_VERIFIER_WAITING" in timed_status["verificationOutput"]
     assert len(pushes.read_text().splitlines()) == 1 and len(server.pulls) == 1 and len(server.notices) == 1
+    assert "SYNTHETIC_VERIFIER_" not in repr(server.posts)
 
     cancel = subprocess.Popen([*bridge, *run_args(setup("cancel in test"), "block")], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -256,6 +303,7 @@ esac
             raise AssertionError("no verification container started")
         out, err = cancel.communicate(timeout=20)
         assert cancel.returncode == 1 and json.loads(out)["state"] == "CANCELLED", (out, err)
+        assert status(task, diagnostics=True)["verificationOutput"] is None
         assert len(pushes.read_text().splitlines()) == 1
     finally:
         if cancel.poll() is None:

@@ -39,7 +39,7 @@ final class GithubCli {
             switch (command) {
                 case "poll" -> require(args.length == 4 || (args.length == 5 && "--once".equals(args[4])));
                 case "preview" -> require(args.length == 6);
-                case "run" -> require(args.length == 11 && args[6].matches("[0-9a-f]{64}"));
+                case "run" -> require((args.length == 10 || args.length == 11) && args[6].matches("[0-9a-f]{64}"));
                 case "reconcile" -> require(args.length == 5);
                 default -> throw new IllegalArgumentException();
             }
@@ -69,9 +69,10 @@ final class GithubCli {
             require(thread > 0);
             String repository = args[4].toLowerCase(Locale.ROOT);
             if ("run".equals(command)) {
-                var docker = DockerWorker.github(args[8], env, args[9], dockerCli);
+                String seconds = args.length == 11 ? args[9] : null;
+                var docker = DockerWorker.github(args[8], env, seconds, dockerCli);
                 var git = new GithubGit(api, env.getOrDefault("PI_BRIDGE_GIT", "/usr/bin/git"));
-                var dispatch = new GithubDispatch(api, git, docker, args[7], args[10], err);
+                var dispatch = new GithubDispatch(api, git, docker, args[7], args[args.length - 1], err);
                 String digest = args[6];
                 LocalWorker.GithubGate gate = (queue, owner) -> {
                     return claim(config, api, clock, repository, thread, digest, queue, owner, dispatch::scope);

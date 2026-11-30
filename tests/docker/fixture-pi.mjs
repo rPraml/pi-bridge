@@ -102,6 +102,13 @@ for await (const line of createInterface({ input: process.stdin })) {
         for (const key of ["GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK", "DOCKER_HOST"]) assert(!(key in process.env));
         assert.throws(() => fs.openSync("/dispatch-auth.json", "a"), {code: "EROFS"});
         assert.throws(() => fs.openSync("/dispatch-source/config", "a"), {code: "EROFS"});
+        const parent = "/fixture/parent/1/parent-1.pom";
+        const seed = "/opt/pi-bridge/maven-seed" + parent;
+        const privateCopy = "/maven-local" + parent;
+        assert.match(fs.readFileSync(privateCopy, "utf8"), /trusted-image/);
+        assert.throws(() => fs.openSync(seed, "a"), {code: "EROFS"});
+        fs.writeFileSync(privateCopy, "coding must not poison the verifier");
+        fs.writeFileSync("/maven-local/coding-only-marker", "synthetic");
         await smokeRealPi();
         assert.match(fs.readFileSync(auth, "utf8"), /synthetic-github/);
         fs.writeFileSync(auth, "synthetic refresh stays in the container");

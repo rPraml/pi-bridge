@@ -121,7 +121,11 @@ final class GithubDispatch {
             stage = "GITHUB_PATCH";
             String commit = git.candidate(source, patch, baseCommit, selected.thread);
             stage = "GITHUB_TEST";
-            docker.test(claim, new DockerWorker.Checkout(source, commit, null, test));
+            var failed = docker.test(claim, new DockerWorker.Checkout(source, commit, null, test));
+            if (failed != null) {
+                err.println("pi-bridge: verification failed; use status with --verification-output to inspect local diagnostics");
+                return failed;
+            }
             stage = "GITHUB_PREFLIGHT";
             var publication = selected.publication(baseCommit, commit);
             api.within(API_BUDGET, () -> {
