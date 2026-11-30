@@ -69,7 +69,8 @@ final class TaskQueue {
         enum Kind {
             UNKNOWN_TASK("unknown task"), KEY_CONFLICT("idempotency key already used for a different submission"), // Identity
             QUEUE_FULL("task storage limit reached"), NOT_RETRYABLE("only failed, cancelled or interrupted tasks are retryable"), // Limits
-            WORKER_LOCKED("another worker owns this queue"), SCHEMA("unsupported queue schema version"), WORKER_MODE("this queue requires Docker recovery on its original daemon and socket");
+            WORKER_LOCKED("another worker owns this queue"), SCHEMA("unsupported queue schema version"), // Startup
+            WORKER_MODE("this queue requires Docker recovery on its original daemon and socket");
 
             final String diagnostic;
 
@@ -159,7 +160,8 @@ final class TaskQueue {
     // Called only under the existing worker lock, before any launch or state recovery.
     @Nullable UUID dockerScope(@Nullable DockerEndpoint endpoint) throws SQLException, Refusal {
         return transaction(true, connection -> {
-            try (var query = connection.createStatement(); var rows = query.executeQuery("SELECT daemon, socket, scope FROM docker_worker")) {
+            String select = "SELECT daemon, socket, scope FROM docker_worker";
+            try (var query = connection.createStatement(); var rows = query.executeQuery(select)) {
                 if (rows.next()) {
                     if (!new DockerEndpoint(rows.getString(1), rows.getString(2)).equals(endpoint)) {
                         throw Refusal.Kind.WORKER_MODE.error();
@@ -171,7 +173,8 @@ final class TaskQueue {
                 return null;
             }
             UUID scope = UUID.randomUUID();
-            try (var insert = sql(connection, "INSERT INTO docker_worker VALUES (1, ?, ?, ?)", endpoint.daemon, endpoint.socket, scope.toString())) {
+            String bind = "INSERT INTO docker_worker VALUES (1, ?, ?, ?)";
+            try (var insert = sql(connection, bind, endpoint.daemon, endpoint.socket, scope.toString())) {
                 insert.executeUpdate();
             }
             return scope;
