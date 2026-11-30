@@ -1,7 +1,7 @@
 # pi-bridge
 A self-hosted Java orchestration service for the Pi coding agent. GitHub issues and MCP clients share one controlled task queue. Security and human approval are core requirements.
 
-Status: **0.0.1 local RPC proof of concept**. Java 25, a Spring Boot 4 Maven build and executable JAR, and no application context or server. Licensed under [Apache-2.0](LICENSE).
+Status: **0.0.2 development — local RPC and durable prompt queue**. Java 25, a Spring Boot 4 Maven build and executable JAR, and no application context or server. Licensed under [Apache-2.0](LICENSE).
 
 ## Build and run
 
@@ -9,24 +9,51 @@ Requires a Java 25 JDK and installed Maven 3.9+. The build uses the published [B
 
 ```sh
 mvn -B -ntp clean verify
-java -jar target/pi-bridge-0.0.1.jar --help
+java -jar target/pi-bridge-0.0.2-SNAPSHOT.jar --help
 ```
 
 Use a **trusted** Pi executable at an absolute path. The child uses a fixed argument list and a fresh temporary home and working directory. It gets a fixed `PATH` (`/usr/bin:/bin`), not your shell's environment. Install Pi with a runtime available on that path or point to a dedicated, trusted launcher that locates its own runtime. A per-user Pi installer that expects your usual `HOME` or `PATH` may not work unchanged.
 
 ```sh
 # Local state probe; no model invocation.
-java -jar target/pi-bridge-0.0.1.jar state /absolute/path/to/pi 10
+java -jar target/pi-bridge-0.0.2-SNAPSHOT.jar state /absolute/path/to/pi 10
 
 # One prompt, read as UTF-8 to stdin EOF; requires a dedicated test model configuration.
 printf '%s\n' 'Reply with one word.' | \
   PI_BRIDGE_AGENT_DIR=/absolute/path/to/test-agent-config \
-  java -jar target/pi-bridge-0.0.1.jar prompt /absolute/path/to/pi 30
+  java -jar target/pi-bridge-0.0.2-SNAPSHOT.jar prompt /absolute/path/to/pi 30
 ```
 
 Run real Pi smoke tests only with explicit owner approval and without production credentials. `PI_BRIDGE_AGENT_DIR` is optional; without it Pi gets an empty configuration directory. If used, point it at a dedicated, trusted test profile, not your normal Pi configuration. Pi can read and modify that directory and may contact the configured model provider. Never put secrets in prompts or treat model text as trusted. Extensions, built-in tools, skills, prompt templates, themes, project context files and session persistence are disabled in the launch arguments.
 
 `state` prints only `isStreaming`. `prompt` prints final assistant text blocks and the stop reason, or `{"status":"handled"}` for a prompt handled without a run. A `length` stop reason means the output may be incomplete. Successful output is one JSON record; failures produce only bridge-owned diagnostics on stderr. Exit codes: `0` success, `1` RPC/process failure, `2` invalid CLI/input, `124` deadline, `130` Java-side interruption (shell signal exit codes may differ).
+
+## Local queue
+
+Use only **trusted local prompts**, a trusted executable, and (if needed) a dedicated test Pi profile. The queue is offline except for whatever the configured Pi profile does. It does not ingest GitHub issues, enable coding tools, or expose a server.
+
+```sh
+# The parent must exist. Use a private parent you control on a local Linux filesystem.
+q="$HOME/pi-bridge-local-queue"
+bridge() { java --enable-native-access=ALL-UNNAMED -jar target/pi-bridge-0.0.2-SNAPSHOT.jar "$@"; }
+
+printf '%s\n' 'Reply with one word.' | bridge submit "$q" local-example-1
+bridge list "$q"
+id=00000000-0000-0000-0000-000000000000  # replace with the UUID from submit or list
+bridge status "$q" "$id"
+bridge cancel "$q" "$id"
+bridge retry "$q" "$id" local-example-retry-1
+
+# Run in a separate terminal (define bridge and q there too). Ctrl-C or SIGTERM to stop.
+bridge worker run "$q" /absolute/path/to/pi 30 1
+```
+
+- `submit` reads non-blank UTF-8 input to EOF (16 KiB maximum). A key (1–128 ASCII letters, digits, `_ . : -`) is unique within that queue. Repeating the same key with the exact same prompt and retry lineage returns the existing task in its current state. Conflicting reuse fails. `retry` copies the original prompt from a `FAILED`, `CANCELLED` or `INTERRUPTED` task, requires a fresh key, and creates a new UUID with `retryOf`; retrying the same request/key is idempotent. Check for uncertain external effects before retrying.
+- Metadata includes the UUID and state. `list` returns up to 100 tasks, newest first; pass the last UUID as the optional third argument to page back. `status` includes the result (only on success) and ordered audit history. Prompts, idempotency keys and raw RPC errors are not printed by the queue. Results may themselves echo prompts or contain untrusted text. These commands return one JSON record on success; operational errors (including key conflict, full queue or a second worker) exit `1`, invalid CLI/input exits `2`.
+- `worker run` stays in the foreground. Its timeout defaults to 30 seconds (1–300), concurrency to one (1–8). Each attempt starts a fresh process using the same restricted launcher as direct RPC. If you explicitly set `PI_BRIDGE_AGENT_DIR` at concurrency above one, the attempts share that profile directory; only do so with a configuration safe for concurrent use. The worker does not use per-task executables or settings. SQLite uses JNI; the JVM option above authorizes native access for the packaged app.
+- A queued cancellation is final and never launches Pi. A running cancellation is durable and asynchronous: the worker polls and interrupts its attempt, cleans up, and then records `CANCELLED`. If completion committed first, cancellation is a no-op. On a worker restart, abandoned `RUNNING` and `CANCEL_REQUESTED` tasks become `INTERRUPTED`; queued work stays queued. An interrupted task may already have had effects and is never automatically replayed. A hard kill cannot clean up previously launched children; check the environment before retrying.
+- Use a dedicated absolute directory on a **local filesystem with SQLite and OS file locking** (not NFS, SMB, or a shared/aliased directory). The bridge creates the final directory at `0700` and files at `0600`, and rejects symbolic links, hard-linked queue files, and incompatible permissions. Keep the path and files stable; do not edit, remove, replace, or alias `worker.lock` or the SQLite files while any bridge process uses them. Ensure the parent is trusted and cannot be renamed or tampered with by other users. This is not an authorization boundary against the same OS identity.
+- Prompts, keys, results and audit history are retained in **local plaintext**, including SQLite journals/backups. Do not submit secrets, use secret keys, or send results or the queue to shared logging. There is no automatic expiry, purge or secure deletion. The DB retains at most 1,000 tasks total (including terminal tasks) and up to 256 KiB of serialized result per task. To start another queue, stop every client/worker and use a new private directory; archive or remove old data offline per local policy. Idempotency does not carry over to a new DB.
 
 ## Protocol and limits
 
@@ -34,6 +61,6 @@ Verified against installed `pi --version` **1.7.0** using its CLI help, bundled 
 
 - Up to 16 KiB of prompt input, 8 pending requests internally, 256 KiB per stdout record, 8 MiB total stdout and 1 MiB total stderr per child. Child stderr is drained and discarded; its contents, raw RPC errors and unrelated response data are not logged.
 - The RPC deadline defaults to 30 seconds (range 1–300), starting after process launch. It covers pipe I/O, responses, settlement and normal shutdown, not reading CLI stdin or OS cleanup. Successful exchanges close Pi's stdin and allow at most one second for orderly exit within the deadline. Interrupts (including normal JVM shutdown on Ctrl-C/SIGTERM) and failures trigger bounded, best-effort termination of Pi and observed descendants. This is not resumable and does not use RPC `abort` or drain queued work.
-- This is **not a sandbox**. The child runs under the caller's OS identity. Filesystem and network access are not contained, and detached descendants may escape cleanup. Do not use untrusted executables, profiles or external issue text. No GitHub worker, database, remote MCP, or production exposure is included.
+- This is **not a sandbox**. The child runs under the caller's OS identity. Filesystem and network access are not contained, and detached or racing descendants may escape cleanup. Process handles still reporting observed descendants alive after the bounded wait are reported by PID on stderr; this is not complete process-tree detection. The RPC and cleanup deadlines cannot bound a stalled OS call. Do not use untrusted executables, profiles or external issue text. No GitHub integration, MCP, or production exposure is included.
 
 See [architecture](ARCHITECTURE.md), [security](SECURITY.md), [roadmap](ROADMAP.md) and [agent instructions](AGENTS.md). Independent of Sortghost; initially private.

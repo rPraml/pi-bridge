@@ -1,6 +1,7 @@
 package dev.praml.pibridge;
 
 import java.io.Serial;
+import java.util.List;
 
 /**
  * Only bridge-owned diagnostics cross the CLI boundary.
@@ -24,9 +25,15 @@ final class RpcFailure extends Exception {
     }
 
     final Kind kind;
+    final long[] survivors;
 
     RpcFailure(Kind kind) {
+        this(kind, List.of());
+    }
+
+    RpcFailure(Kind kind, List<Long> survivors) {
         super(kind.diagnostic);
         this.kind = kind;
+        this.survivors = survivors.stream().mapToLong(Long::longValue).toArray();
     }
 }

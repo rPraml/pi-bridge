@@ -175,7 +175,7 @@ class PiBridgeTest {
         }
     }
 
-    private static void assertExited(long[] pids) throws Exception {
+    static void assertExited(long... pids) throws Exception {
         for (long pid : pids) {
             var handle = ProcessHandle.of(pid);
             if (handle.isPresent()) {
@@ -228,7 +228,11 @@ class PiBridgeTest {
     }
 
     private Path launcher(String mode) throws Exception {
-        Path path = temp.resolve("synthetic executable");
+        return launcher(temp, mode);
+    }
+
+    static Path launcher(Path directory, String mode) throws Exception {
+        Path path = directory.resolve("synthetic executable");
         String fixture = SyntheticPi.class.getName();
         String command = String.join(" ", "exec", quote(javaBin()), "-cp", quote(classPath()), fixture, quote(mode), "\"$@\"");
         Files.writeString(path, "#!/bin/sh\n" + command + "\n");
@@ -240,11 +244,11 @@ class PiBridgeTest {
         return new ProcessBuilder(javaBin(), "-cp", classPath(), SyntheticPi.class.getName(), mode).directory(temp.toFile());
     }
 
-    private static String javaBin() {
+    static String javaBin() {
         return Path.of(System.getProperty("java.home"), "bin", "java").toString();
     }
 
-    private static String classPath() {
+    static String classPath() {
         return System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
     }
 

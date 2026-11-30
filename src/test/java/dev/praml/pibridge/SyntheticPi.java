@@ -33,6 +33,24 @@ public final class SyntheticPi {
         }
         try (var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             var first = read(in);
+            if ("queue-fixture".equals(mode)) {
+                require("prompt".equals(first.path("type").stringValue()));
+                String job = first.path("message").stringValue();
+                if (job.startsWith("block-")) {
+                    require(job.matches("block-[a-z0-9-]+"));
+                    Path config = Path.of(System.getenv("PI_CODING_AGENT_DIR"));
+                    Path partial = Files.writeString(config.resolve(job + ".tmp"), Long.toString(ProcessHandle.current().pid()));
+                    Files.move(partial, config.resolve(job + ".pid"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                    mode = "hang";
+                } else {
+                    mode = switch (job) {
+                        case "test-timeout" -> "unsettled";
+                        case "test-failure" -> "provider-error";
+                        case "test-output-limit" -> "oversized-result";
+                        default -> "prompt";
+                    };
+                }
+            }
             switch (mode) {
                 case "state", "bad-exit", "late-invalid", "shutdown-hang" -> {
                     System.err.print(MARKER);
@@ -47,7 +65,7 @@ public final class SyntheticPi {
                     emit(prefix + "\"delta\":\"first\u2028second\u2029third\"}}\r");
                     response(first, JSON.createObjectNode().put("received", 1));
                 }
-                case "prompt", "provider-error", "aborted" -> {
+                case "prompt", "provider-error", "aborted", "oversized-result" -> {
                     require("prompt".equals(first.path("type").stringValue()) && first.path("message").isString());
                     emit("{\"type\":\"agent_start\"}");
                     emit("{\"type\":\"agent_end\",\"messages\":[],\"willRetry\":true}");
@@ -58,7 +76,8 @@ public final class SyntheticPi {
                             .put("role", "assistant")
                             .put("stopReason", "provider-error".equals(mode) ? "error" : "stop")
                             .put("errorMessage", MARKER);
-                    message.putArray("content").addObject().put("type", "text").put("text", first.path("message").stringValue());
+                    String reply = "oversized-result".equals(mode) ? "界".repeat(45_000) : first.path("message").stringValue();
+                    message.putArray("content").addObject().put("type", "text").put("text", reply);
                     emit(event.toString());
                     emit("{\"type\":\"agent_settled\",\"aborted\":" + "aborted".equals(mode) + "}");
                     // The caller must not miss a settlement emitted before the prompt response.
