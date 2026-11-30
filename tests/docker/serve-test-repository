@@ -1,0 +1,5 @@
+#!/bin/sh
+case "${SSH_ORIGINAL_COMMAND-}" in
+    "git-upload-pack '/srv/allowed.git'") exec git-upload-pack /srv/allowed.git ;;
+    *) exit 42 ;;
+esac

@@ -58,7 +58,7 @@ final class QueueCli {
             }
             return 0;
         } catch (IllegalArgumentException e) {
-            err.println("pi-bridge: invalid queue options, executable, task ID, idempotency key or prompt input (see --help)");
+            err.println("pi-bridge: invalid queue or worker options, task ID, idempotency key or prompt input (see --help)");
             return 2;
         } catch (TaskQueue.Refusal e) {
             err.println("pi-bridge: " + e.getMessage());
@@ -79,7 +79,19 @@ final class QueueCli {
     private static void runWorker(String[] args,
             Map<String, String> env,
             PrintStream err) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
-        require(args.length >= 4 && args.length <= 6 && "run".equals(args[1]));
+        require(args.length >= 4 && args.length <= 6);
+        if ("docker".equals(args[1])) {
+            require(args.length <= 5);
+            DockerWorker docker;
+            try {
+                docker = DockerWorker.configure(args[3], env, args.length == 5 ? args[4] : "30");
+            } catch (IOException e) {
+                throw new IllegalArgumentException();
+            }
+            new LocalWorker(docker, err).run(new QueueDatabase(Path.of(args[2])));
+            return;
+        }
+        require("run".equals(args[1]));
         int concurrency = args.length == 6 ? Integer.parseInt(args[5]) : 1;
         require(concurrency >= 1 && concurrency <= LocalWorker.MAX_CONCURRENCY);
         PiExecution execution;

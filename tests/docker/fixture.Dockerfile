@@ -1,0 +1,22 @@
+ARG WORKER_IMAGE
+FROM ${WORKER_IMAGE} AS rpc
+ARG TEST_RUN
+LABEL dev.praml.pi-bridge.test=${TEST_RUN}
+ARG WORKER_UID
+ARG WORKER_GID
+USER 0:0
+RUN mv /usr/local/bin/pi /usr/local/bin/real-pi
+COPY --chmod=0555 fixture-pi.mjs /usr/local/bin/pi
+USER ${WORKER_UID}:${WORKER_GID}
+
+FROM ${WORKER_IMAGE} AS ssh
+USER 0:0
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-server \
+    && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* \
+    && mkdir -p /run/sshd /fixture \
+    && usermod -p '*' worker \
+    && git init --bare /srv/allowed.git \
+    && git init --bare /srv/denied.git \
+    && chown -R worker /srv/allowed.git /srv/denied.git
+COPY --chmod=0555 serve-test-repository /usr/local/bin/serve-test-repository
+ENTRYPOINT ["/usr/sbin/sshd"]

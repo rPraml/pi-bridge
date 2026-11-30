@@ -34,11 +34,15 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
         if (agentDir != null && !Files.isDirectory(agentDir)) {
             throw new IllegalArgumentException();
         }
+        return new PiExecution(pi, agentDir, timeout(seconds));
+    }
+
+    static Duration timeout(String seconds) {
         int timeout = Integer.parseInt(seconds);
         if (timeout < 1 || timeout > 300) {
             throw new IllegalArgumentException();
         }
-        return new PiExecution(pi, agentDir, Duration.ofSeconds(timeout));
+        return Duration.ofSeconds(timeout);
     }
 
     JsonNode run(@Nullable String message) throws IOException, RpcFailure {
@@ -48,12 +52,17 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
             Path work = Files.createDirectory(scratch.path.resolve("work"));
             Path config = agentDir == null ? Files.createDirectory(home.resolve("agent")) : agentDir;
             checkInterrupted();
-            try (var rpc = new PiRpc(processBuilder(work, home, config), timeout)) {
-                checkInterrupted();
-                JsonNode result = message == null ? state(rpc) : prompt(rpc, message);
-                rpc.finish();
-                return result;
-            }
+            return exchange(processBuilder(work, home, config), timeout, message);
+        }
+    }
+
+    static JsonNode exchange(ProcessBuilder builder, Duration timeout, @Nullable String message) throws RpcFailure {
+        checkInterrupted();
+        try (var rpc = new PiRpc(builder, timeout)) {
+            checkInterrupted();
+            JsonNode result = message == null ? state(rpc) : prompt(rpc, message);
+            rpc.finish();
+            return result;
         }
     }
 
