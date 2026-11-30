@@ -371,12 +371,21 @@ final class PiRpc implements AutoCloseable {
                 root.destroyForcibly();
             }
             long until = System.nanoTime() + SHUTDOWN_GRACE.toNanos();
-            try {
-                if (!process.waitFor(remaining(until), TimeUnit.NANOSECONDS) || !awaitStreams(until)) {
-                    throw new RpcFailure(CLEANUP);
+            boolean drained = false;
+            do {
+                try {
+                    drained = process.waitFor(remaining(until), TimeUnit.NANOSECONDS) && awaitStreams(until);
+                    while (remaining(until) > 0 && descendants.stream().anyMatch(ProcessHandle::isAlive)) {
+                        TimeUnit.NANOSECONDS.sleep(Math.min(remaining(until), TimeUnit.MILLISECONDS.toNanos(10)));
+                    }
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
                 }
-            } catch (InterruptedException e) {
-                interrupted = true;
+            } while (remaining(until) > 0);
+            var survivors = descendants.stream().filter(ProcessHandle::isAlive).map(ProcessHandle::pid).toList();
+            if (!drained || !survivors.isEmpty()) {
+                throw new RpcFailure(CLEANUP, survivors);
             }
         } finally {
             if (interrupted) {

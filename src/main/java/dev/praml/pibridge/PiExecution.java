@@ -1,0 +1,191 @@
+package dev.praml.pibridge;
+
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import org.jspecify.annotations.Nullable;
+import tools.jackson.databind.JsonNode;
+
+import static dev.praml.pibridge.PiRpc.JSON;
+import static dev.praml.pibridge.RpcFailure.Kind.CANCELLED;
+import static dev.praml.pibridge.RpcFailure.Kind.CLEANUP;
+import static dev.praml.pibridge.RpcFailure.Kind.PROTOCOL;
+import static dev.praml.pibridge.RpcFailure.Kind.RUN_FAILED;
+
+/**
+ * Shared one-shot execution for direct CLI calls and queue attempts.
+ */
+record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
+    static PiExecution configure(String executable, Map<String, String> env, String seconds) throws IOException {
+        Path pi = absoluteRealPath(executable);
+        if (!Files.isRegularFile(pi) || !Files.isExecutable(pi)) {
+            throw new IllegalArgumentException();
+        }
+        String configured = env.get("PI_BRIDGE_AGENT_DIR");
+        Path agentDir = configured == null ? null : absoluteRealPath(configured);
+        if (agentDir != null && !Files.isDirectory(agentDir)) {
+            throw new IllegalArgumentException();
+        }
+        int timeout = Integer.parseInt(seconds);
+        if (timeout < 1 || timeout > 300) {
+            throw new IllegalArgumentException();
+        }
+        return new PiExecution(pi, agentDir, Duration.ofSeconds(timeout));
+    }
+
+    JsonNode run(@Nullable String message) throws IOException, RpcFailure {
+        checkInterrupted();
+        try (var scratch = new Scratch()) {
+            Path home = Files.createDirectory(scratch.path.resolve("home"));
+            Path work = Files.createDirectory(scratch.path.resolve("work"));
+            Path config = agentDir == null ? Files.createDirectory(home.resolve("agent")) : agentDir;
+            checkInterrupted();
+            try (var rpc = new PiRpc(processBuilder(work, home, config), timeout)) {
+                checkInterrupted();
+                JsonNode result = message == null ? state(rpc) : prompt(rpc, message);
+                rpc.finish();
+                return result;
+            }
+        }
+    }
+
+    static boolean reportCleanup(Throwable error, PrintStream err) {
+        boolean failed = false;
+        if (error instanceof RpcFailure rpc && rpc.kind == CLEANUP && rpc.survivors.length != 0) {
+            err.println("pi-bridge: observed Pi descendants still alive after cleanup: " + Arrays.toString(rpc.survivors));
+        }
+        for (Throwable suppressed : error.getSuppressed()) {
+            if (suppressed instanceof IOException || suppressed instanceof RpcFailure || suppressed instanceof SecurityException) {
+                err.println("pi-bridge: " + CLEANUP.diagnostic);
+                failed = true;
+            }
+            failed |= reportCleanup(suppressed, err);
+        }
+        return failed;
+    }
+
+    private static void checkInterrupted() throws RpcFailure {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new RpcFailure(CANCELLED);
+        }
+    }
+
+    private static Path absoluteRealPath(String value) throws IOException {
+        Path path = Path.of(value);
+        if (!path.isAbsolute()) {
+            throw new IllegalArgumentException();
+        }
+        return path.toRealPath();
+    }
+
+    private ProcessBuilder processBuilder(Path work, Path home, Path config) {
+        var builder = new ProcessBuilder(executable.toString(), "--mode", "rpc", "--no-session", "--no-tools", "--no-extensions");
+        builder.command().addAll(List.of("--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files"));
+        builder.directory(work.toFile());
+        var childEnv = builder.environment();
+        childEnv.clear();
+        childEnv.put("PATH", "/usr/bin:/bin");
+        childEnv.put("HOME", home.toString());
+        childEnv.put("TMPDIR", home.toString());
+        childEnv.put("PI_CODING_AGENT_DIR", config.toString());
+        return builder;
+    }
+
+    private static JsonNode state(PiRpc rpc) throws RpcFailure {
+        JsonNode data = rpc.await(rpc.request(PiRpc.Command.STATE, null));
+        JsonNode streaming = data.path("isStreaming");
+        if (!streaming.isBoolean()) {
+            throw new RpcFailure(PROTOCOL);
+        }
+        return JSON.createObjectNode().put("isStreaming", streaming.asBoolean());
+    }
+
+    private static JsonNode prompt(PiRpc rpc, String message) throws RpcFailure {
+        JsonNode data = rpc.await(rpc.request(PiRpc.Command.PROMPT, message));
+        String disposition = data.path("disposition").stringValue(null);
+        if ("handled".equals(disposition)) {
+            return JSON.createObjectNode().put("status", "handled");
+        }
+        if (!"started".equals(disposition)) {
+            // A fresh process has no existing run to which we can safely attribute this prompt.
+            throw new RpcFailure(PROTOCOL);
+        }
+        var run = rpc.awaitSettlement();
+        JsonNode assistant = run.assistant();
+        if (run.aborted() || assistant == null) {
+            throw new RpcFailure(RUN_FAILED);
+        }
+        String reason = assistant.path("stopReason").stringValue(null);
+        if (!("stop".equals(reason) || "length".equals(reason))) {
+            throw new RpcFailure(RUN_FAILED);
+        }
+        var result = JSON.createObjectNode().put("status", "settled").put("stopReason", reason);
+        var text = result.putArray("text");
+        JsonNode content = assistant.path("content");
+        if (!content.isArray()) {
+            throw new RpcFailure(PROTOCOL);
+        }
+        for (JsonNode block : content) {
+            if ("text".equals(block.path("type").stringValue(null))) {
+                String value = block.path("text").stringValue(null);
+                if (value == null) {
+                    throw new RpcFailure(PROTOCOL);
+                }
+                text.add(value);
+            }
+        }
+        return result;
+    }
+
+    private static final class Scratch implements AutoCloseable {
+        final Path path = Files.createTempDirectory("pi-bridge-");
+
+        Scratch() throws IOException {
+        }
+
+        @Override
+        public void close() throws IOException {
+            long deadline = System.nanoTime() + Duration.ofSeconds(1).toNanos();
+            Files.walkFileTree(path, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                    return delete(file);
+                }
+
+                @Override
+                public FileVisitResult postVisitDirectory(Path dir, @Nullable IOException error) throws IOException {
+                    if (error != null) {
+                        throw error;
+                    }
+                    return delete(dir);
+                }
+
+                @Override
+                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+                    checkDeadline();
+                    return FileVisitResult.CONTINUE;
+                }
+
+                private FileVisitResult delete(Path file) throws IOException {
+                    checkDeadline();
+                    Files.delete(file);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                private void checkDeadline() throws IOException {
+                    if (System.nanoTime() >= deadline) {
+                        throw new IOException();
+                    }
+                }
+            });
+        }
+    }
+}

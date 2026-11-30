@@ -1,0 +1,425 @@
+package dev.praml.pibridge;
+
+import java.io.Serial;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import org.jspecify.annotations.Nullable;
+import tools.jackson.databind.JsonNode;
+
+import static dev.praml.pibridge.PiRpc.JSON;
+
+/**
+ * The only writer of task state. All task transitions include an audit insert before commit.
+ */
+final class TaskQueue {
+    static final int TASK_LIMIT = 1_000;
+    static final int PAGE_SIZE = 100;
+    static final int RESULT_LIMIT = 256 * 1024;
+    private static final int SCHEMA_VERSION = 1;
+    private static final String COLUMNS = "id, retry_of, state, created_at, updated_at";
+
+    enum State {
+        QUEUED, RUNNING, CANCEL_REQUESTED, SUCCEEDED, FAILED, CANCELLED, INTERRUPTED;
+
+        boolean retryable() {
+            return this == FAILED || this == CANCELLED || this == INTERRUPTED;
+        }
+    }
+
+    record Task(UUID id, @Nullable UUID retryOf, State state, String createdAt, String updatedAt) {
+    }
+
+    record Event(@Nullable State from, State to, String reason, String at) {
+    }
+
+    record Status(Task task, @Nullable JsonNode result, List<Event> audit) {
+    }
+
+    record Claim(UUID id, String owner, String prompt) {
+    }
+
+    record Outcome(State state, String reason, @Nullable String result, boolean cleanupFailed) {
+        static Outcome success(JsonNode value) {
+            byte[] data = JSON.writeValueAsBytes(value);
+            if (data.length > RESULT_LIMIT) {
+                return failure("OUTPUT_LIMIT", false);
+            }
+            return new Outcome(State.SUCCEEDED, "COMPLETED", new String(data, StandardCharsets.UTF_8), false);
+        }
+
+        static Outcome failure(String reason, boolean cleanupFailed) {
+            return new Outcome(State.FAILED, reason, null, cleanupFailed);
+        }
+    }
+
+    static final class Refusal extends Exception {
+        @Serial
+        private static final long serialVersionUID = 1L;
+
+        enum Kind {
+            UNKNOWN_TASK("unknown task"), KEY_CONFLICT("idempotency key already used for a different submission"), // Identity
+            QUEUE_FULL("task storage limit reached"), NOT_RETRYABLE("only failed, cancelled or interrupted tasks are retryable"), // Limits
+            WORKER_LOCKED("another worker owns this queue"), SCHEMA("unsupported queue schema version");
+
+            final String diagnostic;
+
+            Kind(String diagnostic) {
+                this.diagnostic = diagnostic;
+            }
+
+            Refusal error() {
+                return new Refusal(this);
+            }
+        }
+
+        final Kind kind;
+
+        private Refusal(Kind kind) {
+            super(kind.diagnostic);
+            this.kind = kind;
+        }
+    }
+
+    private final QueueDatabase database;
+
+    TaskQueue(QueueDatabase database) throws SQLException, Refusal {
+        this.database = database;
+        migrate();
+    }
+
+    private void migrate() throws SQLException, Refusal {
+        transaction(true, connection -> {
+            try (var sql = connection.createStatement()) {
+                int version;
+                try (var rows = sql.executeQuery("PRAGMA user_version")) {
+                    rows.next();
+                    version = rows.getInt(1);
+                }
+                if (version == 0) {
+                    // Migration 0 -> 1. No IF NOT EXISTS: incompatible partial schemas must fail closed.
+                    sql.executeUpdate("""
+                            CREATE TABLE tasks (
+                                id TEXT NOT NULL UNIQUE,
+                                idempotency_key TEXT NOT NULL UNIQUE,
+                                retry_of TEXT REFERENCES tasks(id),
+                                prompt TEXT NOT NULL,
+                                state TEXT NOT NULL CHECK (state IN
+                                    ('QUEUED','RUNNING','CANCEL_REQUESTED','SUCCEEDED','FAILED','CANCELLED','INTERRUPTED')),
+                                owner TEXT,
+                                result TEXT,
+                                created_at TEXT NOT NULL,
+                                updated_at TEXT NOT NULL,
+                                CHECK ((owner IS NOT NULL) = (state IN ('RUNNING','CANCEL_REQUESTED'))),
+                                CHECK ((result IS NOT NULL) = (state = 'SUCCEEDED'))
+                            ) STRICT
+                            """);
+                    sql.executeUpdate("""
+                            CREATE TABLE audit (
+                                event_id INTEGER PRIMARY KEY,
+                                task_id TEXT NOT NULL REFERENCES tasks(id),
+                                from_state TEXT,
+                                to_state TEXT NOT NULL,
+                                reason TEXT NOT NULL,
+                                at TEXT NOT NULL
+                            ) STRICT
+                            """);
+                    sql.executeUpdate("CREATE INDEX audit_task ON audit(task_id, event_id)");
+                    sql.executeUpdate("PRAGMA user_version = 1");
+                } else if (version != SCHEMA_VERSION) {
+                    throw Refusal.Kind.SCHEMA.error();
+                }
+            }
+            return null;
+        });
+    }
+
+    Task submit(String key, @Nullable UUID retryOf, @Nullable String message) throws SQLException, Refusal {
+        return transaction(true, connection -> {
+            String prompt = retryOf == null ? Objects.requireNonNull(message) : prompt(connection, retryOf);
+            String byKey = "SELECT " + COLUMNS + ", prompt FROM tasks WHERE idempotency_key = ?";
+            try (var query = sql(connection, byKey, key); var rows = query.executeQuery()) {
+                if (rows.next()) {
+                    Task existing = task(rows);
+                    if (!Objects.equals(existing.retryOf, retryOf) || !prompt.equals(rows.getString("prompt"))) {
+                        throw Refusal.Kind.KEY_CONFLICT.error();
+                    }
+                    return existing;
+                }
+            }
+            if (retryOf != null && !find(connection, retryOf).state.retryable()) {
+                throw Refusal.Kind.NOT_RETRYABLE.error();
+            }
+            try (var count = connection.createStatement(); var rows = count.executeQuery("SELECT count(*) FROM tasks")) {
+                rows.next();
+                if (rows.getInt(1) >= TASK_LIMIT) {
+                    throw Refusal.Kind.QUEUE_FULL.error();
+                }
+            }
+            UUID id = UUID.randomUUID();
+            String now = now();
+            try (var insert = sql(connection, """
+                    INSERT INTO tasks (id, idempotency_key, retry_of, prompt, state, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'QUEUED', ?, ?)
+                    """, id.toString(), key, retryOf == null ? null : retryOf.toString(), prompt, now, now)) {
+                insert.executeUpdate();
+            }
+            audit(connection, id, null, State.QUEUED, retryOf == null ? "SUBMITTED" : "RETRIED", now);
+            return new Task(id, retryOf, State.QUEUED, now, now);
+        });
+    }
+
+    List<Task> list(@Nullable UUID before) throws SQLException, Refusal {
+        return transaction(false, connection -> {
+            if (before != null) {
+                find(connection, before);
+            }
+            String where = before == null ? "" : " WHERE rowid < (SELECT rowid FROM tasks WHERE id = ?)";
+            String query = "SELECT " + COLUMNS + " FROM tasks" + where + " ORDER BY rowid DESC LIMIT " + PAGE_SIZE;
+            var params = before == null ? new String[0] : new String[]{before.toString()};
+            try (var stmt = sql(connection, query, params); var rows = stmt.executeQuery()) {
+                var result = new ArrayList<Task>();
+                while (rows.next()) {
+                    result.add(task(rows));
+                }
+                return result;
+            }
+        });
+    }
+
+    Status status(UUID id) throws SQLException, Refusal {
+        return transaction(false, connection -> {
+            Task task;
+            @Nullable String data;
+            String details = "SELECT " + COLUMNS + ", result FROM tasks WHERE id = ?";
+            try (var query = sql(connection, details, id.toString()); var rows = query.executeQuery()) {
+                if (!rows.next()) {
+                    throw Refusal.Kind.UNKNOWN_TASK.error();
+                }
+                task = task(rows);
+                data = rows.getString("result");
+            }
+            var events = new ArrayList<Event>();
+            String history = "SELECT from_state, to_state, reason, at FROM audit WHERE task_id = ? ORDER BY event_id";
+            try (var query = sql(connection, history, id.toString()); var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    String from = rows.getString(1);
+                    State to = State.valueOf(rows.getString(2));
+                    events.add(new Event(from == null ? null : State.valueOf(from), to, rows.getString(3), rows.getString(4)));
+                }
+            }
+            return new Status(task, data == null ? null : JSON.readTree(data), events);
+        });
+    }
+
+    Task cancel(UUID id) throws SQLException, Refusal {
+        return transaction(true, connection -> {
+            Task task = find(connection, id);
+            switch (task.state) {
+                case QUEUED -> change(connection, id, State.QUEUED, null, State.CANCELLED, null, null, "CANCELLED_BEFORE_CLAIM");
+                case RUNNING -> {
+                    String owner = owner(connection, id);
+                    change(connection, id, State.RUNNING, owner, State.CANCEL_REQUESTED, owner, null, "CANCEL_REQUESTED");
+                }
+                default -> {
+                    return task;
+                }
+            }
+            return find(connection, id);
+        });
+    }
+
+    @Nullable Claim claim(String worker) throws SQLException, Refusal {
+        return transaction(true, connection -> {
+            Claim claim;
+            String oldest = "SELECT id, prompt FROM tasks WHERE state = 'QUEUED' ORDER BY rowid LIMIT 1";
+            try (var query = sql(connection, oldest); var rows = query.executeQuery()) {
+                if (!rows.next()) {
+                    return null;
+                }
+                claim = new Claim(UUID.fromString(rows.getString(1)), worker, rows.getString(2));
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                return null; // The busy handler may have acquired the write lock after shutdown was requested.
+            }
+            change(connection, claim.id, State.QUEUED, null, State.RUNNING, worker, null, "CLAIMED");
+            return claim;
+        });
+    }
+
+    Set<UUID> cancellationRequests(String worker) throws SQLException {
+        String pending = "SELECT id FROM tasks WHERE owner = ? AND state = 'CANCEL_REQUESTED'";
+        try (var connection = database.connect(); var query = sql(connection, pending, worker); var rows = query.executeQuery()) {
+            var ids = new HashSet<UUID>();
+            while (rows.next()) {
+                ids.add(UUID.fromString(rows.getString(1)));
+            }
+            return ids;
+        }
+    }
+
+    boolean finish(Claim claim, Outcome outcome, boolean stopping) throws SQLException, Refusal {
+        return transaction(true, connection -> {
+            String cleanup = outcome.cleanupFailed ? "_CLEANUP_FAILED" : "";
+            String cancelReason = "CANCELLED" + cleanup;
+            if (transition(connection, claim.id, State.CANCEL_REQUESTED, claim.owner, State.CANCELLED, null, null, cancelReason)) {
+                return true;
+            }
+            State state = stopping ? State.INTERRUPTED : outcome.state;
+            String reason = (stopping ? "WORKER_STOPPED" : outcome.reason) + cleanup;
+            return transition(connection, claim.id, State.RUNNING, claim.owner, state, null, stopping ? null : outcome.result, reason);
+        });
+    }
+
+    /**
+     * Called only after obtaining the OS worker lock. Prior execution is uncertain, not a retry.
+     */
+    void recover() throws SQLException, Refusal {
+        transaction(true, connection -> {
+            record Abandoned(UUID id, State state, String owner) {
+            }
+            var abandoned = new ArrayList<Abandoned>();
+            String active = "SELECT id, state, owner FROM tasks WHERE state IN ('RUNNING','CANCEL_REQUESTED')";
+            try (var query = sql(connection, active); var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    abandoned.add(new Abandoned(UUID.fromString(rows.getString(1)), State.valueOf(rows.getString(2)), rows.getString(3)));
+                }
+            }
+            for (var task : abandoned) {
+                change(connection, task.id, task.state, task.owner, State.INTERRUPTED, null, null, "WORKER_RESTARTED");
+            }
+            return null;
+        });
+    }
+
+    private static Task task(ResultSet rows) throws SQLException {
+        UUID id = UUID.fromString(rows.getString("id"));
+        String parent = rows.getString("retry_of");
+        UUID retryOf = parent == null ? null : UUID.fromString(parent);
+        State state = State.valueOf(rows.getString("state"));
+        return new Task(id, retryOf, state, rows.getString("created_at"), rows.getString("updated_at"));
+    }
+
+    private static Task find(Connection connection, UUID id) throws SQLException, Refusal {
+        String metadata = "SELECT " + COLUMNS + " FROM tasks WHERE id = ?";
+        try (var query = sql(connection, metadata, id.toString()); var rows = query.executeQuery()) {
+            if (!rows.next()) {
+                throw Refusal.Kind.UNKNOWN_TASK.error();
+            }
+            return task(rows);
+        }
+    }
+
+    private static String prompt(Connection connection, UUID id) throws SQLException, Refusal {
+        try (var query = sql(connection, "SELECT prompt FROM tasks WHERE id = ?", id.toString()); var rows = query.executeQuery()) {
+            if (!rows.next()) {
+                throw Refusal.Kind.UNKNOWN_TASK.error();
+            }
+            return rows.getString(1);
+        }
+    }
+
+    private static String owner(Connection connection, UUID id) throws SQLException {
+        try (var query = sql(connection, "SELECT owner FROM tasks WHERE id = ?", id.toString()); var rows = query.executeQuery()) {
+            rows.next();
+            return rows.getString(1);
+        }
+    }
+
+    private static void change(Connection connection,
+            UUID id,
+            State from,
+            @Nullable String owner,
+            State to,
+            @Nullable String newOwner,
+            @Nullable String result,
+            String reason) throws SQLException {
+        if (!transition(connection, id, from, owner, to, newOwner, result, reason)) {
+            throw new SQLException("state changed inside queue write transaction");
+        }
+    }
+
+    private static boolean transition(Connection connection,
+            UUID id,
+            State from,
+            @Nullable String owner,
+            State to,
+            @Nullable String newOwner,
+            @Nullable String result,
+            String reason) throws SQLException {
+        String now = now();
+        try (var update = sql(connection, """
+                UPDATE tasks SET state = ?, owner = ?, result = ?, updated_at = ?
+                WHERE id = ? AND state = ? AND owner IS ?
+                """, to.name(), newOwner, result, now, id.toString(), from.name(), owner)) {
+            if (update.executeUpdate() == 0) {
+                return false;
+            }
+        }
+        audit(connection, id, from, to, reason, now);
+        return true;
+    }
+
+    private static void audit(Connection connection,
+            UUID id,
+            @Nullable State from,
+            State to,
+            String reason,
+            String now) throws SQLException {
+        String insert = "INSERT INTO audit (task_id, from_state, to_state, reason, at) VALUES (?, ?, ?, ?, ?)";
+        String previous = from == null ? null : from.name();
+        try (var stmt = sql(connection, insert, id.toString(), previous, to.name(), reason, now)) {
+            stmt.executeUpdate();
+        }
+    }
+
+    private static String now() {
+        return Instant.now().toString();
+    }
+
+    private static PreparedStatement sql(Connection connection, String query, @Nullable String... values) throws SQLException {
+        PreparedStatement statement = connection.prepareStatement(query);
+        try {
+            for (int i = 0; i < values.length; i++) {
+                statement.setString(i + 1, values[i]);
+            }
+            return statement;
+        } catch (SQLException e) {
+            statement.close();
+            throw e;
+        }
+    }
+
+    @FunctionalInterface
+    private interface Transaction<T extends @Nullable Object> {
+        T run(Connection connection) throws SQLException, Refusal;
+    }
+
+    private <T extends @Nullable Object> T transaction(boolean write, Transaction<T> operation) throws SQLException, Refusal {
+        // Explicit transaction SQL avoids JDBC drivers that immediately begin another transaction on commit.
+        try (var connection = database.connect(); var control = connection.createStatement()) {
+            control.executeUpdate(write ? "BEGIN IMMEDIATE" : "BEGIN");
+            try {
+                T result = operation.run(connection);
+                control.executeUpdate("COMMIT");
+                return result;
+            } catch (SQLException | Refusal | RuntimeException | Error e) {
+                try {
+                    control.executeUpdate("ROLLBACK");
+                } catch (SQLException rollback) {
+                    e.addSuppressed(rollback);
+                }
+                throw e;
+            }
+        }
+    }
+}
