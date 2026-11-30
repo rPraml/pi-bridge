@@ -45,11 +45,20 @@ final class QueueCli {
                     queue(args[1]).list(before).forEach(task -> tasks.add(taskJson(task)));
                     out.println(tasks);
                 }
-                case "status", "cancel" -> {
-                    require(args.length == 3);
+                case "status" -> {
+                    boolean showOutput = args.length == 4 && "--verification-output".equals(args[3]);
+                    require(args.length == 3 || showOutput);
                     UUID id = id(args[2]);
-                    var queue = queue(args[1]);
-                    out.println("status".equals(args[0]) ? statusJson(queue.status(id)) : taskJson(queue.cancel(id)));
+                    var status = queue(args[1]).status(id, showOutput);
+                    var json = statusJson(status);
+                    if (showOutput) {
+                        json.put("verificationOutput", status.verificationOutput());
+                    }
+                    out.println(json);
+                }
+                case "cancel" -> {
+                    require(args.length == 3);
+                    out.println(taskJson(queue(args[1]).cancel(id(args[2]))));
                 }
                 case "retry" -> {
                     require(args.length == 4);

@@ -21,8 +21,11 @@ def main():
     tail = tail[len(headers):]
     body = None
     if method == "POST":
-        assert tail[0] == "-f" and tail[1].startswith("content=")
-        body = json.dumps({"content": tail[1][len("content="):]})
+        if tail[:2] == ["--input", "-"]:
+            body = json.dumps(json.load(sys.stdin))
+        else:
+            assert tail[0] == "-f" and tail[1].startswith("content=")
+            body = json.dumps({"content": tail[1][len("content="):]})
         tail = tail[2:]
     else:
         assert method == "GET"

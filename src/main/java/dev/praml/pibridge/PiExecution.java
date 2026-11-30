@@ -154,7 +154,7 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
         return result;
     }
 
-    private static final class Scratch implements AutoCloseable {
+    static final class Scratch implements AutoCloseable {
         final Path path = Files.createTempDirectory("pi-bridge-");
 
         Scratch() throws IOException {

@@ -16,15 +16,19 @@ import static dev.praml.pibridge.PiRpc.JSON;
 public final class PiBridge {
     static final int PROMPT_LIMIT = 16 * 1024;
     private static final String USAGE = """
-            Usage: java -jar pi-bridge-0.0.2-SNAPSHOT.jar state|prompt /absolute/path/to/pi [timeout-seconds]
-                   java -jar pi-bridge-0.0.2-SNAPSHOT.jar submit /absolute/queue-dir idempotency-key < prompt.txt
-                   java -jar pi-bridge-0.0.2-SNAPSHOT.jar list /absolute/queue-dir [before-task-id]
-                   java -jar pi-bridge-0.0.2-SNAPSHOT.jar status|cancel /absolute/queue-dir task-id
-                   java -jar pi-bridge-0.0.2-SNAPSHOT.jar retry /absolute/queue-dir task-id new-idempotency-key
-                   java -jar pi-bridge-0.0.2-SNAPSHOT.jar worker run /absolute/queue-dir /absolute/pi [timeout-seconds] [concurrency]
-                   java -jar pi-bridge-0.0.2-SNAPSHOT.jar worker docker /absolute/queue-dir image [timeout-seconds]
-                   java -jar pi-bridge-0.0.2-SNAPSHOT.jar github poll config.yaml /absolute/queue-dir [--once]
-                   java -jar pi-bridge-0.0.2-SNAPSHOT.jar github preview config.yaml /absolute/queue-dir owner/repo thread
+            Usage: java -jar pi-bridge-0.0.5-SNAPSHOT.jar state|prompt /absolute/path/to/pi [timeout-seconds]
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar submit /absolute/queue-dir idempotency-key < prompt.txt
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar list /absolute/queue-dir [before-task-id]
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar status /absolute/queue-dir task-id [--verification-output]
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar cancel /absolute/queue-dir task-id
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar retry /absolute/queue-dir task-id new-idempotency-key
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar worker run /absolute/queue-dir /absolute/pi [timeout-seconds] [concurrency]
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar worker docker /absolute/queue-dir image [timeout-seconds]
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar github poll config.yaml /absolute/queue-dir [--once]
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar github preview config.yaml /absolute/queue-dir owner/repo thread
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar github run config.yaml /absolute/queue-dir owner/repo thread
+                       digest base-sha image [timeout-seconds] test-argv-json
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar github reconcile config.yaml /absolute/queue-dir task-id
             Queue commands use SQLite JNI; use --enable-native-access=ALL-UNNAMED before -jar.""";
 
     private PiBridge() {
@@ -38,7 +42,8 @@ public final class PiBridge {
             caller.interrupt();
             try {
                 boolean docker = args.length > 1 && "worker".equals(args[0]) && "docker".equals(args[1]);
-                cleaned.await(docker ? 18 : 6, TimeUnit.SECONDS);
+                boolean github = args.length > 1 && "github".equals(args[0]) && "run".equals(args[1]);
+                cleaned.await(docker || github ? 18 : 6, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }

@@ -1,6 +1,7 @@
 package dev.praml.pibridge;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.Serial;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -62,6 +63,7 @@ final class DockerWorker {
     private final @Nullable Path knownHosts;
     private final @Nullable String model;
     private final String network;
+    private final boolean github;
     private long nextSweep;
     private String scope = "";
     private String imageId = "";
@@ -75,7 +77,8 @@ final class DockerWorker {
             @Nullable Path key,
             @Nullable Path knownHosts,
             @Nullable String model,
-            String network) {
+            String network,
+            boolean github) {
         this.executable = executable;
         this.socket = socket;
         this.image = image;
@@ -85,6 +88,7 @@ final class DockerWorker {
         this.knownHosts = knownHosts;
         this.model = model;
         this.network = network;
+        this.github = github;
     }
 
     static DockerWorker configure(String image, Map<String, String> env, String seconds) {
@@ -92,8 +96,21 @@ final class DockerWorker {
     }
 
     static DockerWorker configure(String image, Map<String, String> env, String seconds, Path executable) {
+        return configure(image, env, seconds, executable, false);
+    }
+
+    static DockerWorker github(String image, Map<String, String> env, @Nullable String seconds, Path executable) {
+        return configure(image, env, seconds, executable, true);
+    }
+
+    private static DockerWorker configure(String image,
+            Map<String, String> env,
+            @Nullable String seconds,
+            Path executable,
+            boolean github) {
         Path socket = resolveSocket(absolute("PI_BRIDGE_DOCKER_SOCKET", env.getOrDefault("PI_BRIDGE_DOCKER_SOCKET", "/run/docker.sock")));
-        Path auth = absolute("PI_BRIDGE_DOCKER_AUTH_FILE", env.get("PI_BRIDGE_DOCKER_AUTH_FILE"));
+        String authOption = github ? "PI_BRIDGE_GITHUB_AUTH_FILE" : "PI_BRIDGE_DOCKER_AUTH_FILE";
+        Path auth = absolute(authOption, env.get(authOption));
         String sshKey = env.get("PI_BRIDGE_DOCKER_SSH_KEY");
         String hosts = env.get("PI_BRIDGE_DOCKER_KNOWN_HOSTS");
         String model = env.get("PI_BRIDGE_DOCKER_MODEL");
@@ -102,7 +119,10 @@ final class DockerWorker {
             throw new InvalidOptions("Docker worker requires a valid local image reference");
         }
         if (!"auth.json".equals(auth.getFileName().toString())) {
-            throw new InvalidOptions("PI_BRIDGE_DOCKER_AUTH_FILE must point to a file named auth.json");
+            throw new InvalidOptions(authOption + " must point to a file named auth.json");
+        }
+        if (github && (sshKey != null || hosts != null)) {
+            throw new InvalidOptions("GitHub dispatch does not accept SSH credential mounts");
         }
         if ((sshKey == null) != (hosts == null)) {
             throw new InvalidOptions("set PI_BRIDGE_DOCKER_SSH_KEY and PI_BRIDGE_DOCKER_KNOWN_HOSTS together, or omit both");
@@ -115,13 +135,28 @@ final class DockerWorker {
         }
         Path keyPath = sshKey == null ? null : absolute("PI_BRIDGE_DOCKER_SSH_KEY", sshKey);
         Path hostsPath = hosts == null ? null : absolute("PI_BRIDGE_DOCKER_KNOWN_HOSTS", hosts);
-        Duration timeout;
+        Duration timeout = github ? githubTimeout(seconds) : localTimeout(Objects.requireNonNull(seconds));
+        return new DockerWorker(executable, socket, image, timeout, auth, keyPath, hostsPath, model, network, github);
+    }
+
+    private static Duration localTimeout(String seconds) {
         try {
-            timeout = PiExecution.timeout(seconds);
+            return PiExecution.timeout(seconds);
         } catch (IllegalArgumentException e) {
             throw new InvalidOptions("Docker worker task timeout must be an integer from 1 to 300 seconds");
         }
-        return new DockerWorker(executable, socket, image, timeout, auth, keyPath, hostsPath, model, network);
+    }
+
+    static Duration githubTimeout(@Nullable String seconds) {
+        try {
+            int value = seconds == null ? 3600 : Integer.parseInt(seconds);
+            if (value >= 1 && value <= 7200) {
+                return Duration.ofSeconds(value);
+            }
+        } catch (NumberFormatException ignored) {
+            // Report only a bridge-owned diagnostic.
+        }
+        throw new InvalidOptions("GitHub timeout must be an integer from 1 to 7200 seconds");
     }
 
     private static Path resolveSocket(Path configured) {
@@ -186,23 +221,98 @@ final class DockerWorker {
         nextSweep = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
     }
 
+    record Checkout(Path source, String commit, @Nullable Path patch, @Nullable List<String> test) {
+    }
+
     JsonNode run(TaskQueue.Claim claim) throws IOException, RpcFailure {
+        return run(claim, claim.prompt(), null);
+    }
+
+    JsonNode run(TaskQueue.Claim claim, String prompt, @Nullable Checkout checkout) throws IOException, RpcFailure {
         verifyCredentials();
         if (Thread.currentThread().isInterrupted()) {
             throw new RpcFailure(CANCELLED);
         }
         String name = "pibridge-" + scope + "-" + claim.id();
-        try (var container = new Container(name)) {
-            return PiExecution.exchange(command("start", "--attach", "--interactive", container.id), timeout, claim.prompt());
+        try (var container = new Container(name, checkout)) {
+            return PiExecution.exchange(command("start", "--attach", "--interactive", container.id), timeout, prompt);
+        }
+    }
+
+    TaskQueue.@Nullable Outcome test(TaskQueue.Claim claim, Checkout checkout) throws IOException, RpcFailure, InterruptedException {
+        if (Thread.interrupted()) {
+            throw new InterruptedException();
+        }
+        String name = "pibridge-" + scope + "-" + claim.id() + "-test";
+        try (var container = new Container(name, checkout)) {
+            long deadline = System.nanoTime() + timeout.toNanos();
+            var process = command("start", "--attach", container.id)
+                    .redirectInput(ProcessBuilder.Redirect.from(Path.of("/dev/null").toFile()))
+                    .redirectErrorStream(true)
+                    .start();
+            var tail = new VerifierOutput();
+            var drain = new FutureTask<>(() -> {
+                try (var stream = process.getInputStream()) {
+                    tail.read(stream);
+                }
+                return null;
+            });
+            var reader = Thread.ofVirtual().name("docker-verifier-output").start(drain);
+            try {
+                if (!process.waitFor(remaining(deadline), TimeUnit.NANOSECONDS) || !reader.join(Duration.ofNanos(remaining(deadline)))) {
+                    return TaskQueue.Outcome.verificationFailure("GITHUB_TEST_TIMEOUT", tail.snapshot());
+                }
+                if (drain.state() != java.util.concurrent.Future.State.SUCCESS) {
+                    return TaskQueue.Outcome.verificationFailure("GITHUB_TEST_OUTPUT", tail.snapshot());
+                }
+                return process.exitValue() == 0 ? null : TaskQueue.Outcome.verificationFailure("GITHUB_TEST", tail.snapshot());
+            } finally {
+                process.destroyForcibly();
+                reader.interrupt();
+            }
+        }
+    }
+
+    // One writer, with a concurrent snapshot only when the attach deadline is exceeded.
+    private static final class VerifierOutput {
+        private final byte[] ring = new byte[TaskQueue.VERIFICATION_OUTPUT_LIMIT];
+        private int cursor;
+        private int size;
+
+        void read(InputStream stream) throws IOException {
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = stream.read(buffer)) != -1) {
+                append(buffer, count);
+            }
+        }
+
+        private synchronized void append(byte[] buffer, int count) {
+            int first = Math.min(count, ring.length - cursor);
+            System.arraycopy(buffer, 0, ring, cursor, first);
+            System.arraycopy(buffer, first, ring, 0, count - first);
+            cursor = (cursor + count) % ring.length;
+            size = Math.min(size + count, ring.length);
+        }
+
+        synchronized byte[] snapshot() {
+            if (size < ring.length) {
+                return Arrays.copyOf(ring, size);
+            }
+            byte[] result = new byte[size];
+            int first = size - cursor;
+            System.arraycopy(ring, cursor, result, 0, first);
+            System.arraycopy(ring, 0, result, first, cursor);
+            return result;
         }
     }
 
     private final class Container implements AutoCloseable {
         private final String id;
 
-        Container(String name) throws RpcFailure {
+        Container(String name, @Nullable Checkout checkout) throws RpcFailure {
             try {
-                id = control(createArgs(name).toArray(String[]::new));
+                id = control(createArgs(name, checkout).toArray(String[]::new));
                 if (!ID.matcher(id).matches()) {
                     throw new IOException();
                 }
@@ -227,22 +337,43 @@ final class DockerWorker {
         }
     }
 
-    private List<String> createArgs(String name) {
-        var args = new ArrayList<>(List.of("create", "--name", name, "--label", LABEL + "=" + scope, "--interactive", "--init"));
+    private List<String> createArgs(String name, @Nullable Checkout checkout) {
+        boolean test = checkout != null && checkout.test() != null;
+        var args = new ArrayList<>(List.of("create", "--name", name, "--label", LABEL + "=" + scope, "--init"));
+        if (!test) {
+            args.add("--interactive");
+        }
         args.addAll(List.of("--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges"));
         args.addAll(List.of("--no-healthcheck", "--restart=no", "--pull=never"));
-        args.addAll(List.of("--log-driver=none", "--user", user, "--workdir", "/workspace", "--network", network));
+        args.addAll(List.of("--log-driver=none", "--user", user, "--workdir", "/workspace", "--network", test ? "none" : network));
         args.addAll(List.of("--cpus=2", "--memory=2g", "--memory-swap=2g", "--pids-limit=128"));
         args.addAll(List.of("--shm-size=32m", "--ulimit", "nofile=1024:1024"));
         args.addAll(List.of("--tmpfs", tmpfs("/workspace", "512m", true), "--tmpfs", tmpfs("/home/worker", "64m", true)));
         args.addAll(List.of("--tmpfs", tmpfs("/tmp", "128m", true), "--tmpfs", tmpfs("/pi-agent", "16m", false)));
-        args.addAll(List.of("--mount", "type=volume,source=pibridge-cache-" + scope + ",target=/cache"));
-        args.addAll(List.of("--mount", bind(auth, "/pi-agent/auth.json", false)));
+        if (checkout != null) {
+            args.addAll(List.of("--ulimit", "fsize=67108864:67108864", "--mount", bind(checkout.source(), "/dispatch-source", true)));
+            args.addAll(List.of("--tmpfs", tmpfs("/maven-local", "512m", true)));
+            args.addAll(List.of("--env", "MAVEN_OPTS=-Dmaven.repo.local=/maven-local", "--env", "npm_config_cache=/tmp/npm"));
+            if (test) {
+                args.addAll(List.of("--entrypoint", "/usr/local/bin/pi-bridge-worker", imageId, "--bridge-test", checkout.commit()));
+                args.addAll(Objects.requireNonNull(checkout.test()));
+                return args;
+            }
+            args.addAll(List.of("--mount", bind(Objects.requireNonNull(checkout.patch()), "/dispatch.patch", false)));
+            args.addAll(List.of("--mount", bind(auth, "/dispatch-auth.json", true)));
+        } else {
+            args.addAll(List.of("--mount", "type=volume,source=pibridge-cache-" + scope + ",target=/cache"));
+            args.addAll(List.of("--mount", bind(auth, "/pi-agent/auth.json", false)));
+        }
         if (key != null && knownHosts != null) {
             args.addAll(List.of("--mount", bind(key, "/credentials/git_key", true)));
             args.addAll(List.of("--mount", bind(knownHosts, "/credentials/known_hosts", true)));
         }
-        args.addAll(List.of("--entrypoint", "/usr/local/bin/pi-bridge-worker", imageId, "--mode", "rpc"));
+        args.addAll(List.of("--entrypoint", "/usr/local/bin/pi-bridge-worker", imageId));
+        if (checkout != null) {
+            args.addAll(List.of("--bridge-code", checkout.commit()));
+        }
+        args.addAll(List.of("--mode", "rpc"));
         args.addAll(List.of("--no-session", "--no-extensions", "--no-mcp", "--no-approve", "--offline"));
         args.addAll(List.of("--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files"));
         args.addAll(List.of("--tools", "read,bash,edit,write"));
@@ -279,7 +410,11 @@ final class DockerWorker {
     }
 
     private void verifyCredentials() throws Failure {
-        verifyFile("PI_BRIDGE_DOCKER_AUTH_FILE", auth, 0600, 07177, "0600");
+        if (github) {
+            verifyFile("PI_BRIDGE_GITHUB_AUTH_FILE", auth, 0400, 07177, "0400 or 0600");
+        } else {
+            verifyFile("PI_BRIDGE_DOCKER_AUTH_FILE", auth, 0600, 07177, "0600");
+        }
         if (key != null && knownHosts != null) {
             verifyFile("PI_BRIDGE_DOCKER_SSH_KEY", key, 0400, 07177, "0400 or 0600");
             verifyFile("PI_BRIDGE_DOCKER_KNOWN_HOSTS", knownHosts, 0400, 0033, "owner-readable, with no group/other write or execute bits");

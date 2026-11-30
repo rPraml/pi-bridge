@@ -1,6 +1,7 @@
 package dev.praml.pibridge;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -59,19 +60,55 @@ class TaskQueueTest {
     @Test
     void migratesAndReopensWithoutDuplicatesAndRejectsNewerSchema() throws Exception {
         assertTrue(Files.size(temp.resolve("queue space ?#%é").resolve(QueueDatabase.DB_NAME)) > 0);
-        assertEquals(3, scalar(database, "PRAGMA user_version"));
+        assertEquals(5, scalar(database, "PRAGMA user_version"));
         var submitted = queue.submit("key", null, "synthetic");
         var reopened = new TaskQueue(new QueueDatabase(temp.resolve("queue space ?#%é")));
         assertEquals(submitted, reopened.status(submitted.id()).task());
         assertEquals(List.of(QUEUED), states(submitted.id()));
-        sql(database, "PRAGMA user_version = 4");
+        sql(database, "PRAGMA user_version = 6");
         assertEquals(SCHEMA, assertThrows(TaskQueue.Refusal.class, () -> new TaskQueue(database)).kind);
-        assertEquals(4, scalar(database, "PRAGMA user_version"));
+        assertEquals(6, scalar(database, "PRAGMA user_version"));
+    }
+
+    @Test
+    void verifierTailIsOptInAndOnlyStoredForFailedGithubVerification() throws Exception {
+        sql(database, "ALTER TABLE tasks DROP COLUMN verification_output");
+        sql(database, "PRAGMA user_version = 4");
+        var reopened = new TaskQueue(database);
+        var tail = TaskQueue.Outcome.verificationFailure("GITHUB_TEST", "synthetic output".getBytes(StandardCharsets.UTF_8));
+
+        var failed = reopened.transaction(true, connection -> TaskQueue.claimGithub(connection, "owner", "synthetic"));
+        assertTrue(reopened.finish(failed, tail, false));
+        assertNull(reopened.status(failed.id()).verificationOutput());
+        assertEquals("synthetic output", new TaskQueue(database).status(failed.id(), true).verificationOutput());
+
+        var cancelled = reopened.transaction(true, connection -> TaskQueue.claimGithub(connection, "owner", "synthetic"));
+        reopened.cancel(cancelled.id());
+        assertTrue(reopened.finish(cancelled, tail, false));
+        assertNull(reopened.status(cancelled.id(), true).verificationOutput());
+    }
+
+    @Test
+    void githubPublicationFenceIsDurableAndWinsOrLosesCancellation() throws Exception {
+        var proposal = new TaskQueue.Publication(50, "fixture/demo", 7, 88, "main", "a".repeat(40), "b".repeat(40));
+        var cancelled = queue.transaction(true, connection -> TaskQueue.claimGithub(connection, "owner", "synthetic"));
+        assertEquals(TaskQueue.State.CANCEL_REQUESTED, queue.cancel(cancelled.id()).state());
+        assertFalse(queue.beginPublication(cancelled, proposal));
+        assertNull(queue.publication(cancelled.id()));
+
+        var running = queue.transaction(true, connection -> TaskQueue.claimGithub(connection, "owner", "synthetic"));
+        assertTrue(queue.beginPublication(running, proposal));
+        assertEquals(RUNNING, queue.cancel(running.id()).state());
+        queue.recover();
+        assertEquals(INTERRUPTED, queue.status(running.id()).task().state());
+        assertEquals(proposal, queue.publication(running.id()));
     }
 
     @Test
     void upgradesVersionOneAndPinsDockerRecoveryToDaemonAndSocket() throws Exception {
         var submitted = queue.submit("v1", null, "synthetic");
+        sql(database, "ALTER TABLE tasks DROP COLUMN verification_output");
+        sql(database, "DROP TABLE github_publication");
         var tables = List.of("github_revision", "github_thread", "github_repository", "github_audit", "github_binding", "docker_worker");
         for (String table : tables) {
             sql(database, "DROP TABLE " + table);
@@ -103,7 +140,7 @@ class TaskQueueTest {
         var results = together(jobs);
         assertEquals(1, new HashSet<>(results).size());
         var reopened = new QueueDatabase(fresh);
-        assertEquals(3, scalar(reopened, "PRAGMA user_version"));
+        assertEquals(5, scalar(reopened, "PRAGMA user_version"));
         assertEquals(1, scalar(reopened, "SELECT count(*) FROM audit"));
     }
 

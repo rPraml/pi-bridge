@@ -81,24 +81,39 @@ final class LocalWorker {
                 String owner) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException;
     }
 
-    /**
-     * A single reviewed claim; never visits the regular backlog or uses a coding-tools runner.
-     */
+    @FunctionalInterface
+    interface GithubAttempt {
+        TaskQueue.Outcome execute(TaskQueue queue, TaskQueue.Claim claim);
+    }
+
     TaskQueue.@Nullable Task runGithub(QueueDatabase database,
             GithubGate gate) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
-        if (docker != null || concurrency != 1) {
+        return runGithub(database, gate, (queue, claim) -> execute(claim));
+    }
+
+    /**
+     * A single reviewed claim; never visits the regular backlog.
+     */
+    TaskQueue.@Nullable Task runGithub(QueueDatabase database,
+            GithubGate gate,
+            GithubAttempt work) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+        if (concurrency != 1) {
             throw new IllegalStateException();
         }
         var lock = database.lockWorker();
         try {
             var queue = new TaskQueue(database);
-            queue.dockerScope(null);
+            if (docker == null) {
+                queue.dockerScope(null);
+            } else {
+                docker.prepare(queue);
+            }
             queue.recover();
             var claim = gate.claim(queue, owner);
             if (claim == null) {
                 return null;
             }
-            var attempt = new Attempt(claim);
+            var attempt = new Attempt(claim, () -> work.execute(queue, claim));
             active.add(attempt);
             try {
                 checkInterrupted();
@@ -149,7 +164,7 @@ final class LocalWorker {
             if (claim == null) {
                 return;
             }
-            var attempt = new Attempt(claim);
+            var attempt = new Attempt(claim, () -> execute(claim));
             active.add(attempt);
             // A native SQLite call can return after shutdown was requested. Track the claim but do not launch it.
             checkInterrupted();
@@ -248,15 +263,15 @@ final class LocalWorker {
         });
     }
 
-    private final class Attempt {
+    private static final class Attempt {
         private final TaskQueue.Claim claim;
         private final FutureTask<TaskQueue.Outcome> result;
         private final Thread thread;
         private boolean interrupted;
 
-        Attempt(TaskQueue.Claim claim) {
+        Attempt(TaskQueue.Claim claim, java.util.concurrent.Callable<TaskQueue.Outcome> work) {
             this.claim = claim;
-            result = new FutureTask<>(() -> execute(claim));
+            result = new FutureTask<>(work);
             thread = Thread.ofVirtual().name("queue-attempt").unstarted(result);
         }
 

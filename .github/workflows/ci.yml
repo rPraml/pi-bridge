@@ -28,7 +28,7 @@ jobs:
           cache: maven
           overwrite-settings: false
       - run: mvn -B -ntp clean verify
-      - name: Docker worker isolation (synthetic credentials)
+      - name: Docker worker and GitHub dispatch (synthetic credentials)
         run: timeout 8m bash tests/docker-worker.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() }}
@@ -56,7 +56,7 @@ jobs:
       - run: mvn -B -ntp -Pnative clean verify
       - name: Native SQLite, Pi subprocess and GitHub polling (mock endpoints)
         run: python3 -B tests/native-smoke.py target/pi-bridge
-      - name: Native Docker worker isolation (synthetic credentials)
+      - name: Native Docker worker and GitHub dispatch (synthetic credentials)
         run: timeout 8m bash tests/docker-worker.sh target/pi-bridge
 
   dependencies:
