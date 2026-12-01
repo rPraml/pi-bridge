@@ -1,10 +1,6 @@
 package dev.praml.pibridge;
 
-import java.io.BufferedInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -16,13 +12,13 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.jspecify.annotations.Nullable;
-import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadConstraints;
 import tools.jackson.core.json.JsonFactory;
 import tools.jackson.core.json.JsonWriteFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import static dev.praml.pibridge.RpcFailure.Kind.BUSY;
 import static dev.praml.pibridge.RpcFailure.Kind.CANCELLED;
@@ -30,7 +26,6 @@ import static dev.praml.pibridge.RpcFailure.Kind.CLEANUP;
 import static dev.praml.pibridge.RpcFailure.Kind.EOF;
 import static dev.praml.pibridge.RpcFailure.Kind.EXIT;
 import static dev.praml.pibridge.RpcFailure.Kind.IO;
-import static dev.praml.pibridge.RpcFailure.Kind.OUTPUT_LIMIT;
 import static dev.praml.pibridge.RpcFailure.Kind.PROTOCOL;
 import static dev.praml.pibridge.RpcFailure.Kind.REJECTED;
 import static dev.praml.pibridge.RpcFailure.Kind.START;
@@ -41,8 +36,6 @@ import static dev.praml.pibridge.RpcFailure.Kind.TIMEOUT;
  */
 final class PiRpc implements AutoCloseable {
     static final int FRAME_LIMIT = 256 * 1024;
-    static final int STDOUT_LIMIT = 8 * 1024 * 1024;
-    static final int STDERR_LIMIT = 1024 * 1024;
     static final JsonMapper JSON = JsonMapper
             .builder(JsonFactory
                     .builder()
@@ -57,7 +50,7 @@ final class PiRpc implements AutoCloseable {
     private static final Duration SHUTDOWN_GRACE = Duration.ofSeconds(1);
 
     enum Command {
-        STATE("get_state"), PROMPT("prompt");
+        STATE("get_state"), PROMPT("prompt"), SESSION_STATS("get_session_stats");
 
         final String wireName;
 
@@ -80,6 +73,8 @@ final class PiRpc implements AutoCloseable {
     }
 
     private final Process process;
+    private final RpcFrames frames;
+    private volatile long stderrBytes;
     private final long deadline;
     private final ArrayBlockingQueue<byte[]> writes = new ArrayBlockingQueue<>(MAX_PENDING + 1);
     private final Map<String, Pending> pending = new HashMap<>();
@@ -100,6 +95,7 @@ final class PiRpc implements AutoCloseable {
             throw new RpcFailure(START);
         }
         deadline = System.nanoTime() + timeout.toNanos();
+        frames = new RpcFrames(process.getInputStream());
         reader = Thread.ofVirtual().name("pi-stdout").start(this::readStdout);
         stderr = Thread.ofVirtual().name("pi-stderr").start(this::readStderr);
         writer = Thread.ofVirtual().name("pi-stdin").start(this::writeStdin);
@@ -180,29 +176,18 @@ final class PiRpc implements AutoCloseable {
     }
 
     private void readStdout() {
-        try (var in = new BufferedInputStream(process.getInputStream())) {
-            var line = new ByteArrayOutputStream();
-            int total = 0;
-            int b;
-            while ((b = in.read()) != -1) {
-                if (++total > STDOUT_LIMIT) {
-                    fail(OUTPUT_LIMIT);
-                    return;
+        try (frames) {
+            while (true) {
+                JsonNode record = frames.next();
+                if (frames.atEof()) {
+                    break;
                 }
-                if (b == '\n') {
-                    dispatch(parse(line.toByteArray()));
-                    line.reset();
-                } else if (line.size() == FRAME_LIMIT) {
-                    fail(OUTPUT_LIMIT);
-                    return;
-                } else {
-                    line.write(b);
+                if (record != null) {
+                    dispatch(record);
                 }
             }
             synchronized (this) {
-                if (line.size() != 0) {
-                    fail(PROTOCOL);
-                } else if (!finishing || !pending.isEmpty()) {
+                if (!finishing || !pending.isEmpty()) {
                     fail(EOF);
                 }
             }
@@ -213,24 +198,16 @@ final class PiRpc implements AutoCloseable {
         }
     }
 
-    private static @Nullable JsonNode parse(byte[] bytes) throws RpcFailure {
-        try {
-            int size = bytes.length;
-            if (size > 0 && bytes[size - 1] == '\r') {
-                size--;
-            }
-            // Decode explicitly: Jackson's byte parser can also accept encodings other than UTF-8.
-            String line = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes, 0, size)).toString();
-            return JSON.readTree(line);
-        } catch (IOException | JacksonException e) {
-            throw new RpcFailure(PROTOCOL);
-        }
+    ObjectNode outputStats() {
+        return JSON
+                .createObjectNode()
+                .put("stdoutBytes", frames.bytes.get())
+                .put("stderrBytes", stderrBytes)
+                .put("records", frames.records.get())
+                .put("largestFrameBytes", frames.largest.get());
     }
 
-    private synchronized void dispatch(@Nullable JsonNode record) throws RpcFailure {
-        if (record == null) {
-            throw new RpcFailure(PROTOCOL);
-        }
+    private synchronized void dispatch(JsonNode record) throws RpcFailure {
         String type = record.path("type").stringValue(null);
         if (type == null || type.isEmpty()) {
             throw new RpcFailure(PROTOCOL);
@@ -275,13 +252,11 @@ final class PiRpc implements AutoCloseable {
     private void readStderr() {
         try (var in = process.getErrorStream()) {
             byte[] bytes = new byte[8192];
-            int total = 0;
+            long total = 0;
             int n;
             while ((n = in.read(bytes)) != -1) {
-                if ((total += n) > STDERR_LIMIT) {
-                    fail(OUTPUT_LIMIT);
-                    return;
-                }
+                total += n;
+                stderrBytes = total;
             }
         } catch (IOException e) {
             fail(IO);

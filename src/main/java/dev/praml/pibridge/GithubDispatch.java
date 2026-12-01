@@ -115,6 +115,8 @@ final class GithubDispatch {
             var patch = Files.createFile(scratch.path.resolve("result.patch"), privateFile);
             stage = "GITHUB_CODE";
             var result = docker.run(claim, CODE_PROMPT + claim.prompt(), new DockerWorker.Checkout(source, baseCommit, patch, null));
+            var codingRpc = result.path("codingRpc");
+            err.println("pi-bridge: coding RPC " + codingRpc);
             if (!"stop".equals(result.path("stopReason").stringValue(null))) {
                 return TaskQueue.Outcome.failure("GITHUB_CODE_INCOMPLETE", false);
             }
@@ -142,8 +144,12 @@ final class GithubDispatch {
             stage = "GITHUB_PUSH";
             git.push(source, publication.slug(), commit, branch(claim.id()));
             stage = "GITHUB_PR";
-            return TaskQueue.Outcome.success(api.within(API_BUDGET, () -> publishPull(publication, claim.id())));
+            var published = api.within(API_BUDGET, () -> publishPull(publication, claim.id()));
+            published.set("codingRpc", codingRpc);
+            return TaskQueue.Outcome.success(published);
         } catch (RpcFailure e) {
+            String diagnostics = e.rpcDiagnostics == null ? "" : "; coding RPC " + e.rpcDiagnostics;
+            err.println("pi-bridge: " + stage + " " + e.getMessage() + diagnostics);
             boolean cleanup = PiExecution.reportCleanup(e, err) || e.kind == CLEANUP;
             return TaskQueue.Outcome.failure(stage + "_" + e.kind.name(), cleanup);
         } catch (IOException | SQLException | TaskQueue.Refusal | SecurityException e) {

@@ -90,6 +90,13 @@ async function probe(ip, hostOnly) {
 
 for await (const line of createInterface({ input: process.stdin })) {
     const { id, type, message } = JSON.parse(line);
+    if (type === "get_session_stats") {
+        emit({type: "response", id, command: type, success: true,
+            data: {tokens: {input: 120, output: 30, cacheRead: 10, cacheWrite: 0, total: 160}, cost: 0.001,
+                assistantMessages: 1, toolCalls: 2, contextUsage: {tokens: 150, contextWindow: 200000},
+                sessionFile: "SYNTHETIC_RPC_PRIVATE"}});
+        continue;
+    }
     assert.equal(type, "prompt");
     emit({ type: "response", id, command: "prompt", success: true, data: { disposition: "started" } });
     const [op, ip, hostOnly] = message.trim().split(" ");
@@ -114,6 +121,19 @@ for await (const line of createInterface({ input: process.stdin })) {
         fs.writeFileSync(auth, "synthetic refresh stays in the container");
         const approved = JSON.parse(message.slice(message.indexOf("\n{") + 1)).approvedComments;
         assert.equal(approved.length, 1);
+        if (approved[0].text === "approved revision changed") {
+            const delta = "SYNTHETIC_RPC_PRIVATE" + "x".repeat(64 * 1024);
+            for (let i = 0; i < 160; i++) {
+                emit({type: "message_update", usage: {}, assistantMessageEvent: {type: "text_delta", contentIndex: 0, delta}});
+                process.stderr.write("SYNTHETIC_RPC_PRIVATE" + "x".repeat(8192));
+            }
+            emit({messages: Array.from({length: 6}, () => ({role: "toolResult", content: [{type: "text", text: delta}]})),
+                type: "agent_end", willRetry: false});
+        }
+        if (approved[0].text === "oversized RPC payload") {
+            emit({type: "message_end", message: {role: "assistant", stopReason: "stop", content: [{type: "text", text: "x".repeat(270000)}]}});
+            continue;
+        }
         if (approved[0].text === "reject symlink") {
             fs.symlinkSync("/etc/passwd", "new-link");
         } else if (approved[0].text === "reject workflow") {
@@ -139,6 +159,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     } else {
         throw new Error("unknown fixture task");
     }
-    emit({ type: "message_end", message: {role: "assistant", stopReason: "stop", content: [{type: "text", text: "fixture-ok"}]} });
+    const content = [{type: "text", text: "fixture-ok"}];
+    if (message.includes('"text":"approved revision changed"')) {
+        content.unshift({type: "thinking", thinking: "SYNTHETIC_RPC_PRIVATE" + "x".repeat(320000)});
+    }
+    emit({ type: "message_end", message: {role: "assistant", stopReason: "stop", content} });
     emit({ type: "agent_settled", aborted: false });
 }

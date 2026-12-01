@@ -83,9 +83,10 @@ class PiBridgeTest {
             wrong-command, PROTOCOL
             invalid-success, PROTOCOL
             eof, EOF
-            long-line, OUTPUT_LIMIT
-            stdout-flood, OUTPUT_LIMIT
-            stderr-flood, OUTPUT_LIMIT
+            wire-limit, RPC_FRAME_LIMIT
+            payload-limit, RPC_PAYLOAD_LIMIT
+            structure-limit, RPC_STRUCTURE_LIMIT
+            malformed-advisory, PROTOCOL
             rejected, REJECTED
             bad-exit, EXIT
             late-invalid, PROTOCOL
@@ -97,8 +98,34 @@ class PiBridgeTest {
         assertEquals("pi-bridge: " + error.diagnostic + System.lineSeparator(), result.err);
     }
 
+    @Test
+    void validHighVolumeAndLargeAdvisoryFrameDoNotTerminateRpc() throws Exception {
+        Result result = cli("state", "high-traffic", "");
+        assertEquals(new Result(0, "{\"isStreaming\":false}" + System.lineSeparator(), ""), result);
+    }
+
+    @Test
+    void largeAssistantFitsInSmallHeapAndRetainsOnlyText() throws Exception {
+        String executable = launcher("large-assistant").toString();
+        var builder = new ProcessBuilder(javaBin(), "-Xmx24m", "-cp", classPath(), PiBridge.class.getName(), "prompt", executable, "12");
+        Process process = builder.start();
+        try {
+            try (var input = process.getOutputStream()) {
+                input.write("test".getBytes(StandardCharsets.UTF_8));
+            }
+            assertTrue(process.waitFor(13, TimeUnit.SECONDS));
+            assertEquals(0, process.exitValue(), new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8));
+            var output = JSON.readTree(process.getInputStream());
+            assertEquals(JSON.createArrayNode().add("first界").add("second\nline"), output.path("text"));
+        } finally {
+            process.destroyForcibly();
+        }
+    }
+
     @ParameterizedTest
     @CsvSource(textBlock = """
+            malformed-large-assistant, PROTOCOL, 1
+            projected-text-limit, RPC_PAYLOAD_LIMIT, 1
             provider-error, RUN_FAILED, 1
             aborted, RUN_FAILED, 1
             queued, PROTOCOL, 1
