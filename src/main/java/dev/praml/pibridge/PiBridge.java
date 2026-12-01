@@ -19,7 +19,7 @@ public final class PiBridge {
             Usage: java -jar pi-bridge-0.0.5-SNAPSHOT.jar state|prompt /absolute/path/to/pi [timeout-seconds]
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar submit /absolute/queue-dir idempotency-key < prompt.txt
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar list /absolute/queue-dir [before-task-id]
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar status /absolute/queue-dir task-id [--verification-output]
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar status /absolute/queue-dir task-id [--verification-output|--execution-checkpoint]
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar cancel /absolute/queue-dir task-id
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar retry /absolute/queue-dir task-id new-idempotency-key
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar worker run /absolute/queue-dir /absolute/pi [timeout-seconds] [concurrency]

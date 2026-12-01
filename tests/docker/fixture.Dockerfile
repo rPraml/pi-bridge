@@ -5,8 +5,11 @@ LABEL dev.praml.pi-bridge.test=${TEST_RUN}
 ARG WORKER_UID
 ARG WORKER_GID
 USER 0:0
-RUN mv /usr/local/bin/pi /usr/local/bin/real-pi
+RUN mv /usr/local/bin/pi /usr/local/bin/real-pi \
+    && mv /usr/local/bin/pi-bridge-budget-pi /usr/local/bin/real-budget-pi \
+    && ln -s /usr/local/bin/pi /usr/local/bin/pi-bridge-budget-pi
 COPY --chmod=0555 fixture-pi.mjs /usr/local/bin/pi
+COPY --chmod=0555 fixture-sdk-stub.mjs /opt/pi-bridge/fixture-sdk-stub.mjs
 COPY --chown=${WORKER_UID}:${WORKER_GID} parent-1.pom /opt/pi-bridge/maven-seed/fixture/parent/1/parent-1.pom
 USER ${WORKER_UID}:${WORKER_GID}
 

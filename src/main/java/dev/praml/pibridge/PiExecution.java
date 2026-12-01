@@ -69,13 +69,22 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
             try {
                 checkInterrupted();
                 ObjectNode result = message == null ? state(rpc) : prompt(rpc, message, usage);
-                rpc.finish();
+                rpc.finish(dispatch ? Duration.ofSeconds(4) : Duration.ofSeconds(1));
                 if (usage != null) {
                     result.set("codingRpc", diagnostics(rpc, usage));
                 }
                 return result;
             } catch (RpcFailure e) {
                 if (usage != null) {
+                    // A settled non-success (including a pre-send budget stop)
+                    // still gets EOF so the worker can export a private patch.
+                    if (e.kind == RUN_FAILED) {
+                        try {
+                            rpc.finish(Duration.ofSeconds(4));
+                        } catch (RpcFailure ignored) {
+                            // The outer Docker lifetime still forces cleanup.
+                        }
+                    }
                     e.rpcDiagnostics = diagnostics(rpc, usage);
                 }
                 throw e;
@@ -204,9 +213,14 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
     }
 
     static final class Scratch implements AutoCloseable {
-        final Path path = Files.createTempDirectory("pi-bridge-");
+        final Path path;
 
         Scratch() throws IOException {
+            this("pi-bridge-");
+        }
+
+        Scratch(String prefix) throws IOException {
+            path = Files.createTempDirectory(prefix);
         }
 
         @Override

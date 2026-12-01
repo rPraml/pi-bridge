@@ -1,6 +1,9 @@
 package dev.praml.pibridge;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -8,8 +11,10 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -22,6 +27,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.databind.JsonNode;
 
 import static dev.praml.pibridge.PiRpc.JSON;
 import static dev.praml.pibridge.TaskQueue.Refusal.Kind.KEY_CONFLICT;
@@ -33,10 +39,12 @@ import static dev.praml.pibridge.TaskQueue.Refusal.Kind.WORKER_LOCKED;
 import static dev.praml.pibridge.TaskQueue.Refusal.Kind.WORKER_MODE;
 import static dev.praml.pibridge.TaskQueue.State.CANCELLED;
 import static dev.praml.pibridge.TaskQueue.State.CANCEL_REQUESTED;
+import static dev.praml.pibridge.TaskQueue.State.FAILED;
 import static dev.praml.pibridge.TaskQueue.State.INTERRUPTED;
 import static dev.praml.pibridge.TaskQueue.State.QUEUED;
 import static dev.praml.pibridge.TaskQueue.State.RUNNING;
 import static dev.praml.pibridge.TaskQueue.State.SUCCEEDED;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -60,18 +68,19 @@ class TaskQueueTest {
     @Test
     void migratesAndReopensWithoutDuplicatesAndRejectsNewerSchema() throws Exception {
         assertTrue(Files.size(temp.resolve("queue space ?#%é").resolve(QueueDatabase.DB_NAME)) > 0);
-        assertEquals(5, scalar(database, "PRAGMA user_version"));
+        assertEquals(6, scalar(database, "PRAGMA user_version"));
         var submitted = queue.submit("key", null, "synthetic");
         var reopened = new TaskQueue(new QueueDatabase(temp.resolve("queue space ?#%é")));
         assertEquals(submitted, reopened.status(submitted.id()).task());
         assertEquals(List.of(QUEUED), states(submitted.id()));
-        sql(database, "PRAGMA user_version = 6");
+        sql(database, "PRAGMA user_version = 7");
         assertEquals(SCHEMA, assertThrows(TaskQueue.Refusal.class, () -> new TaskQueue(database)).kind);
-        assertEquals(6, scalar(database, "PRAGMA user_version"));
+        assertEquals(7, scalar(database, "PRAGMA user_version"));
     }
 
     @Test
     void verifierTailIsOptInAndOnlyStoredForFailedGithubVerification() throws Exception {
+        dropCheckpointColumns();
         sql(database, "ALTER TABLE tasks DROP COLUMN verification_output");
         sql(database, "PRAGMA user_version = 4");
         var reopened = new TaskQueue(database);
@@ -86,6 +95,103 @@ class TaskQueueTest {
         reopened.cancel(cancelled.id());
         assertTrue(reopened.finish(cancelled, tail, false));
         assertNull(reopened.status(cancelled.id(), true).verificationOutput());
+    }
+
+    @Test
+    void upgradesVersionFiveAndPersistsPrivateFailureCheckpoint() throws Exception {
+        var previous = githubClaim();
+        assertTrue(queue.finish(previous, TaskQueue.Outcome.verificationFailure("GITHUB_TEST", new byte[]{'x'}), false));
+        dropCheckpointColumns();
+        sql(database, "PRAGMA user_version = 5");
+        queue = new TaskQueue(database);
+        assertEquals(6, scalar(database, "PRAGMA user_version"));
+        assertEquals("x", queue.status(previous.id(), true).verificationOutput());
+        assertNull(queue.status(previous.id(), false, true).executionCheckpoint());
+
+        var claim = githubClaim();
+        byte[] patch = {0, 1, (byte) 0xff};
+        var diagnostics = JSON.createObjectNode().put("syntheticFrames", 2);
+        var failure = TaskQueue.Outcome.executionFailure("EXECUTION_BUDGET", true, patch, diagnostics);
+        patch[1] = 9;
+        diagnostics.put("syntheticFrames", 9);
+        assertTrue(queue.finish(claim, failure, false));
+
+        var reopened = new TaskQueue(database);
+        assertEquals(FAILED, reopened.cancel(claim.id()).state());
+        assertNull(reopened.status(claim.id()).executionCheckpoint());
+        assertNull(reopened.status(claim.id(), true).executionCheckpoint());
+        var saved = reopened.status(claim.id(), false, true);
+        assertNull(saved.result());
+        assertEquals("EXECUTION_BUDGET_CLEANUP_FAILED", saved.audit().getLast().reason());
+        assertEquals(FAILED, saved.audit().getLast().to());
+        var checkpoint = Objects.requireNonNull(saved.executionCheckpoint());
+        assertArrayEquals(new byte[]{0, 1, (byte) 0xff}, Base64.getDecoder().decode(checkpoint.patchBase64()));
+        assertEquals(JSON.createObjectNode().put("syntheticFrames", 2), checkpoint.diagnostics());
+
+        assertFalse(cli("status", claim.id().toString()).has("executionCheckpoint"));
+        assertFalse(cli("status", claim.id().toString(), "--verification-output").has("executionCheckpoint"));
+        assertFalse(cli("list").get(0).has("executionCheckpoint"));
+        var explicit = cli("status", claim.id().toString(), "--execution-checkpoint");
+        assertFalse(explicit.has("verificationOutput"));
+        assertEquals(checkpoint.patchBase64(), explicit.path("executionCheckpoint").path("patchBase64").stringValue());
+        assertEquals(checkpoint.diagnostics(), explicit.path("executionCheckpoint").path("diagnostics"));
+    }
+
+    @Test
+    void checkpointBoundsAreIndependentAndDoNotTruncateArtifacts() throws Exception {
+        var diagnosticsOnly = githubClaim();
+        var exact = JSON.getNodeFactory().stringNode("x".repeat(TaskQueue.EXECUTION_DIAGNOSTICS_LIMIT - 2));
+        var tooLarge = new byte[TaskQueue.EXECUTION_PATCH_LIMIT + 1];
+        assertTrue(queue.finish(diagnosticsOnly, TaskQueue.Outcome.executionFailure("BUDGET", false, tooLarge, exact), false));
+        var diagnosticCheckpoint = Objects.requireNonNull(queue.status(diagnosticsOnly.id(), false, true).executionCheckpoint());
+        assertNull(diagnosticCheckpoint.patchBase64());
+        assertEquals(exact, diagnosticCheckpoint.diagnostics());
+
+        var patchOnly = githubClaim();
+        var patch = new byte[TaskQueue.EXECUTION_PATCH_LIMIT];
+        var oversized = JSON.getNodeFactory().stringNode("x".repeat(TaskQueue.EXECUTION_DIAGNOSTICS_LIMIT - 1));
+        assertTrue(queue.finish(patchOnly, TaskQueue.Outcome.executionFailure("BUDGET", false, patch, oversized), false));
+        var patchCheckpoint = Objects.requireNonNull(queue.status(patchOnly.id(), false, true).executionCheckpoint());
+        assertArrayEquals(patch, Base64.getDecoder().decode(patchCheckpoint.patchBase64()));
+        assertNull(patchCheckpoint.diagnostics());
+    }
+
+    @Test
+    void checkpointIsDiscardedOnCancellationShutdownAndStaleCompletion() throws Exception {
+        var failure = TaskQueue.Outcome.executionFailure("BUDGET", false, new byte[]{1}, JSON.createObjectNode());
+        var cancelled = githubClaim();
+        assertEquals(CANCEL_REQUESTED, queue.cancel(cancelled.id()).state());
+        assertTrue(queue.finish(cancelled, failure, false));
+        assertEquals(List.of(RUNNING, CANCEL_REQUESTED, CANCELLED), states(cancelled.id()));
+        assertNull(queue.status(cancelled.id(), false, true).executionCheckpoint());
+        assertTrue(cli("status", cancelled.id().toString(), "--execution-checkpoint").path("executionCheckpoint").isNull());
+
+        var stopping = githubClaim();
+        assertTrue(queue.finish(stopping, failure, true));
+        assertEquals(List.of(RUNNING, INTERRUPTED), states(stopping.id()));
+        assertNull(queue.status(stopping.id(), false, true).executionCheckpoint());
+
+        var stale = githubClaim();
+        assertFalse(queue.finish(new TaskQueue.Claim(stale.id(), "wrong generation", stale.prompt()), failure, false));
+        assertEquals(List.of(RUNNING), states(stale.id()));
+        queue.recover();
+        assertFalse(queue.finish(stale, failure, false));
+        assertEquals(List.of(RUNNING, INTERRUPTED), states(stale.id()));
+        assertNull(queue.status(stale.id(), false, true).executionCheckpoint());
+    }
+
+    @Test
+    void checkpointWriteFailureRollsBackFailedStateAndAudit() throws Exception {
+        var claim = githubClaim();
+        sql(database, """
+                CREATE TRIGGER refuse_checkpoint BEFORE UPDATE OF execution_patch ON tasks
+                BEGIN SELECT RAISE(ABORT, 'fixture'); END
+                """);
+        var failure = TaskQueue.Outcome.executionFailure("BUDGET", false, new byte[]{1}, JSON.createObjectNode());
+        assertThrows(SQLException.class, () -> queue.finish(claim, failure, false));
+        assertEquals(RUNNING, queue.status(claim.id()).task().state());
+        assertEquals(List.of(RUNNING), states(claim.id()));
+        assertNull(queue.status(claim.id(), false, true).executionCheckpoint());
     }
 
     @Test
@@ -107,6 +213,7 @@ class TaskQueueTest {
     @Test
     void upgradesVersionOneAndPinsDockerRecoveryToDaemonAndSocket() throws Exception {
         var submitted = queue.submit("v1", null, "synthetic");
+        dropCheckpointColumns();
         sql(database, "ALTER TABLE tasks DROP COLUMN verification_output");
         sql(database, "DROP TABLE github_publication");
         var tables = List.of("github_revision", "github_thread", "github_repository", "github_audit", "github_binding", "docker_worker");
@@ -140,7 +247,7 @@ class TaskQueueTest {
         var results = together(jobs);
         assertEquals(1, new HashSet<>(results).size());
         var reopened = new QueueDatabase(fresh);
-        assertEquals(5, scalar(reopened, "PRAGMA user_version"));
+        assertEquals(6, scalar(reopened, "PRAGMA user_version"));
         assertEquals(1, scalar(reopened, "SELECT count(*) FROM audit"));
     }
 
@@ -385,6 +492,28 @@ class TaskQueueTest {
         Files.delete(otherFile);
         Files.createLink(otherFile, actual.resolve(QueueDatabase.DB_NAME));
         assertThrows(IOException.class, () -> new QueueDatabase(other));
+    }
+
+    private void dropCheckpointColumns() throws SQLException {
+        sql(database, "ALTER TABLE tasks DROP COLUMN execution_patch");
+        sql(database, "ALTER TABLE tasks DROP COLUMN execution_diagnostics");
+    }
+
+    private TaskQueue.Claim githubClaim() throws Exception {
+        return queue.transaction(true, connection -> TaskQueue.claimGithub(connection, "owner", "synthetic"));
+    }
+
+    private JsonNode cli(String command, String... options) {
+        var args = new ArrayList<>(List.of(command, temp.resolve("queue space ?#%é").toString()));
+        args.addAll(List.of(options));
+        var out = new ByteArrayOutputStream();
+        var err = new ByteArrayOutputStream();
+        var stdout = new PrintStream(out, true, StandardCharsets.UTF_8);
+        var stderr = new PrintStream(err, true, StandardCharsets.UTF_8);
+        int exit = QueueCli.run(args.toArray(String[]::new), Map.of(), InputStream.nullInputStream(), stdout, stderr);
+        assertEquals(0, exit, () -> err.toString(StandardCharsets.UTF_8));
+        assertEquals(0, err.size());
+        return JSON.readTree(out.toByteArray());
     }
 
     private TaskQueue.Claim claimed(String owner) throws Exception {

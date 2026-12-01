@@ -1,0 +1,4 @@
+#!/bin/sh
+# Separate entrypoint: a pre-budget image must fail before starting Pi.
+set -eu
+exec /usr/local/bin/pi-bridge-worker --bridge-code "$@"

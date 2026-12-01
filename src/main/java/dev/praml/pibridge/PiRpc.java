@@ -290,6 +290,10 @@ final class PiRpc implements AutoCloseable {
      * End a successful exchange with stdin EOF, then check exit status and both output streams.
      */
     void finish() throws RpcFailure {
+        finish(SHUTDOWN_GRACE);
+    }
+
+    void finish(Duration grace) throws RpcFailure {
         synchronized (this) {
             checkFailure();
             if (!pending.isEmpty() || finishing) {
@@ -299,7 +303,7 @@ final class PiRpc implements AutoCloseable {
             writes.add(END_OF_INPUT);
         }
         process.descendants().forEach(descendants::add);
-        long until = System.nanoTime() + Math.min(remaining(deadline), SHUTDOWN_GRACE.toNanos());
+        long until = System.nanoTime() + Math.min(remaining(deadline), grace.toNanos());
         try {
             boolean exited = process.waitFor(remaining(until), TimeUnit.NANOSECONDS);
             boolean drained = exited && awaitStreams(until);

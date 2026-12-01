@@ -76,7 +76,8 @@ match args[0]:
                 sys.exit(7)
             print("SYNTHETIC_SUCCESS_OUTPUT")
             sys.exit(0)
-        commit = value("--bridge-code", create)
+        assert value("--entrypoint", create) == "/usr/local/bin/pi-bridge-budget-worker"
+        commit = create[create.index("--entrypoint") + 3]
         request = json.loads(sys.stdin.readline())
         assert request["type"] == "prompt"
         approved = json.loads("{" + request["message"].split("\n{", 1)[1])["approvedComments"]
@@ -94,6 +95,15 @@ match args[0]:
                 print("SYNTHETIC_RPC_PRIVATE" + "x" * 8192, file=sys.stderr, flush=True)
             emit({"messages": [{"role": "toolResult", "content": [{"type": "text", "text": delta}]}] * 6,
                   "type": "agent_end", "willRetry": False})
+        exhausted = text == "budgeted requests"
+        Path(binds["/dispatch-budget"]).write_text(json.dumps({
+            "version": 1, "activeMillis": 1, "requests": 3 if exhausted else 1,
+            "completed": 3 if exhausted else 1, "usageSamples": 2 if exhausted else 1,
+            "costSamples": 2 if exhausted else 1, "compactions": 0, "repairs": 0,
+            "input": 120, "output": 30, "cacheRead": 10, "cacheWrite": 0, "cost": 0.001,
+            "stop": {"reason": "REQUESTS", "observed": 3, "limit": 3} if exhausted else None,
+            "warnings": [],
+        }))
         if text == "oversized RPC payload":
             emit({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
                                                     "content": [{"type": "text", "text": "x" * 270000}]}})
@@ -102,7 +112,8 @@ match args[0]:
         content = [{"type": "text", "text": "fixture-ok"}]
         if text == "approved revision changed":
             content.insert(0, {"type": "thinking", "thinking": "SYNTHETIC_RPC_PRIVATE" + "x" * 320000})
-        emit({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": content}})
+        emit({"type": "message_end", "message": {"role": "assistant",
+                                                 "stopReason": "error" if exhausted else "stop", "content": content}})
         emit({"type": "agent_settled", "aborted": False})
         stats = json.loads(sys.stdin.readline())
         assert stats["type"] == "get_session_stats"
