@@ -334,6 +334,13 @@ test('failed, interrupted and locally stopped probes cannot send again or unlock
         assert.throws(() => reserve(f));
         assert(!f.budget.allowsLocalWork());
     }
+    const unmetered = fixture({}, previous);
+    const complete = reserve(unmetered);
+    unmetered.budget.observeStreamEvent(complete, terminal);
+    unmetered.stop('UNMETERED_USAGE', () => unmetered.budget.finish(complete, sample, false, {success: true}));
+    assert(!unmetered.budget.allowsLocalWork());
+    assert.throws(() => reserve(unmetered));
+
     const oversized = fixture({}, previous);
     const large = reserve(oversized);
     oversized.budget.observeProbeBytes(large, 1024 * 1024);
@@ -419,8 +426,11 @@ test('pinned production Codex transport admits only a completed probe (offline)'
         const baseline = await stream(fixtureModel, {messages}, {apiKey, transport: 'sse', maxRetries: 0,
             fetch: () => sse(terminal)}).result();
         assert.equal(baseline.stopReason, 'stop', baseline.errorMessage);
+        const metered = {...terminal, response: {...terminal.response, usage: {input_tokens: 30, output_tokens: 4}}};
         for (const [response, expected, failure, stop] of [
-            [() => sse(terminal), 'stop', null, undefined],
+            [() => sse(metered), 'stop', null, undefined],
+            [() => sse(terminal), 'error', null, 'UNMETERED_USAGE'],
+            [() => new Response('{}', {status: 429, headers: {'retry-after': '1900'}}), 'error', 'AMBIGUOUS_RATE_LIMIT', undefined],
             [() => sse({type: 'response.completed', response: {}}), 'error', null, 'PROBE_INCOMPLETE'],
             [() => sse({type: 'response.incomplete', response: {status: 'incomplete',
                 incomplete_details: {reason: 'max_output_tokens'}}}), 'error', null, 'PROBE_INCOMPLETE'],

@@ -534,7 +534,7 @@ final class TaskQueue {
         return transaction(false, connection -> publication(connection, id));
     }
 
-    private static @Nullable Publication publication(Connection connection, UUID id) throws SQLException {
+    static @Nullable Publication publication(Connection connection, UUID id) throws SQLException {
         String select = "SELECT * FROM github_publication WHERE task_id = ?";
         try (var query = sql(connection, select, id.toString()); var rows = query.executeQuery()) {
             if (!rows.next()) {

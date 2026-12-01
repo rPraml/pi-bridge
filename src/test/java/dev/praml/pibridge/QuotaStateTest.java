@@ -79,12 +79,52 @@ final class QuotaStateTest {
     }
 
     @Test
+    void unsuccessfulFallbackDelaysAnotherSuspendedTaskButNotOtherGroups() throws Exception {
+        var first = Objects.requireNonNull(start("shared", START));
+        exhaust(first, 1, START, START);
+        var a = START.plus(CADENCE);
+        var second = Objects.requireNonNull(start("shared", a));
+        exhaust(second, 1, a, a);
+        var due = a.plus(CADENCE);
+        var running = Objects.requireNonNull(probe(first.id(), due));
+        assertNull(probe(second.id(), due));
+        assertNotNull(start("independent", due));
+
+        var failedAt = due.plusSeconds(5);
+        var retry = failedAt.plus(Duration.ofHours(1));
+        var result = new QuotaState.Settlement(2, null, null, null, failedAt.toEpochMilli(), retry.toEpochMilli());
+        assertTrue(queue.finish(running, TaskQueue.Outcome.paused("GITHUB_CODE_PROVIDER_AMBIGUOUS_RATE_LIMIT", result), false));
+        queue = new TaskQueue(database);
+        assertEquals(PAUSED_RECOVERY, queue.status(first.id()).task().state());
+        assertNull(probe(second.id(), retry.minusMillis(1)));
+        assertNotNull(probe(second.id(), retry));
+    }
+
+    @Test
+    void unattendedAttemptsHaveAPersistedCeiling() throws Exception {
+        var initial = Objects.requireNonNull(start("shared", START));
+        var id = initial.id();
+        exhaust(initial, 1, START, START);
+        for (int i = 1; i <= 3; i++) {
+            var due = START.plus(CADENCE.multipliedBy(i));
+            queue = new TaskQueue(database);
+            exhaust(Objects.requireNonNull(probe(id, due)), i + 1, due, due);
+        }
+        var later = START.plus(Duration.ofDays(1));
+        queue = new TaskQueue(database);
+        assertNull(probe(id, later));
+        assertEquals(3, info(id, later).path("probeCount").intValue());
+        var saved = saved(id);
+        assertNotNull(queue.transaction(true, c -> QuotaState.claim(c, id, saved, "operator", later, false)));
+    }
+
+    @Test
     void cancellationAndUncertainAttemptsNeverReplay() throws Exception {
         var a = Objects.requireNonNull(start("shared", START));
         exhaust(a, 1, START, START);
         var stale = saved(a.id());
         assertEquals(CANCELLED, queue.cancel(a.id()).state());
-        assertNull(queue.transaction(true, c -> QuotaState.claim(c, a.id(), stale, "late", START.plus(CADENCE))));
+        assertNull(queue.transaction(true, c -> QuotaState.claim(c, a.id(), stale, "late", START.plus(CADENCE), true)));
         assertTrue(info(a.id(), START).path("sealedCheckpoint").booleanValue());
 
         var b = Objects.requireNonNull(start("shared", START.plus(CADENCE)));
@@ -176,6 +216,21 @@ final class QuotaStateTest {
     }
 
     @Test
+    void waitingTaskWithStaleAccountingGenerationCannotBeClaimed() throws Exception {
+        var initial = Objects.requireNonNull(start("shared", START));
+        exhaust(initial, 1, START, START);
+        queue.transaction(true, c -> {
+            try (var sql = c.createStatement()) {
+                sql.executeUpdate("UPDATE quota_task SET reported_generation = NULL");
+            }
+            return null;
+        });
+        assertNull(probe(initial.id(), START.plus(CADENCE)));
+        assertEquals(PAUSED_RECOVERY, queue.status(initial.id()).task().state());
+        assertEquals(0, saved(initial.id()).probes());
+    }
+
+    @Test
     void staleGenerationCannotCommitItsSeal() throws Exception {
         var initial = Objects.requireNonNull(start("shared", START));
         exhaust(initial, 1, START, START);
@@ -217,7 +272,7 @@ final class QuotaStateTest {
 
     private TaskQueue.@Nullable Claim probe(UUID id, Instant now) throws Exception {
         var saved = saved(id);
-        return queue.transaction(true, c -> QuotaState.claim(c, id, saved, UUID.randomUUID().toString(), now));
+        return queue.transaction(true, c -> QuotaState.claim(c, id, saved, UUID.randomUUID().toString(), now, true));
     }
 
     private tools.jackson.databind.node.ObjectNode info(UUID id, Instant now) throws Exception {

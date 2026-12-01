@@ -60,6 +60,11 @@ final class GithubDispatch {
         this.clock = clock;
     }
 
+    void continuation(Authority approved, LocalScope unchanged, java.time.Clock clock) {
+        resumable(approved, clock);
+        this.localScope = unchanged;
+    }
+
     void automatic(Authority approved, LocalScope unchanged, String quotaGroup, java.time.Clock clock) {
         this.automaticAuthority = approved;
         this.localScope = unchanged;
@@ -71,6 +76,12 @@ final class GithubDispatch {
         verifyLocal();
         if (automaticAuthority != null && !automaticAuthority.valid(task)) {
             throw new ScopeChanged("task approval changed or was revoked; use status to inspect the consumed attempt");
+        }
+    }
+
+    private void verifyContinuation(UUID task) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
+        if (localScope == null || authority == null || !authority.valid(task)) {
+            throw new ScopeChanged("continuation approval changed or was revoked; use status to inspect the consumed attempt");
         }
     }
 
@@ -209,10 +220,14 @@ final class GithubDispatch {
                 ledger = attempt.ledger();
                 resume = new DockerWorker.Resume(attempt, identity, saved.balance());
             }
-            if (automaticAuthority != null) {
+            boolean continuing = saved != null && saved.probes() > 0;
+            if (automaticAuthority != null || continuing) {
                 stage = "GITHUB_LAUNCH_AUTHORIZATION";
                 api.within(API_BUDGET, () -> {
                     verifyAutomatic(claim.id());
+                    if (continuing) {
+                        verifyContinuation(claim.id());
+                    }
                     var pinned = selected.publication(baseCommit, baseCommit);
                     verifyTarget(api, pinned, api.get("/repos/" + pinned.slug()));
                     verifyLocal();
@@ -231,9 +246,11 @@ final class GithubDispatch {
                     throw failure;
                 }
                 if (failure.kind == RpcFailure.Kind.CANCELLED) {
-                    if (automaticQuotaGroup != null) {
+                    var cancelled = TaskQueue.Outcome.failure("GITHUB_CODE_CANCELLED", false);
+                    if (saved != null || automaticQuotaGroup != null) {
                         var snapshot = docker.codingBudget().read(ledger, elapsed(codingStarted), elapsed(started));
-                        return withAutomaticCooldown(TaskQueue.Outcome.failure("GITHUB_CODE_CANCELLED", false), snapshot);
+                        return saved == null ? withAutomaticCooldown(cancelled, snapshot)
+                                : cancelled.withQuota(settlement(saved, snapshot, null));
                     }
                     throw failure;
                 }
@@ -431,6 +448,9 @@ final class GithubDispatch {
     private ObjectNode publishPull(TaskQueue.Publication publication,
             UUID task) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
         verifyAutomatic(task);
+        if (localScope != null && authority != null) {
+            verifyContinuation(task);
+        }
         verifyTarget(api, publication, api.get("/repos/" + publication.slug()));
         String branch = branch(task);
         if (!publication.commit().equals(ref(api, publication.repository(), branch))) {

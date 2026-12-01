@@ -280,7 +280,8 @@ export class ExecutionBudget {
         const fields = ['input', 'output', 'cacheRead', 'cacheWrite'];
         // Codex initializes usage fields to zero before any response. Only count
         // a final snapshot when the wire stream actually supplied usage.
-        if (reported && fields.every(k => Number.isSafeInteger(usage?.[k]) && usage[k] >= 0)) {
+        const metered = reported && fields.every(k => Number.isSafeInteger(usage?.[k]) && usage[k] >= 0);
+        if (metered) {
             this.state.usageSamples++;
             for (const k of fields) this.state[k] = Math.min(Number.MAX_SAFE_INTEGER, this.state[k] + usage[k]);
         }
@@ -297,14 +298,15 @@ export class ExecutionBudget {
         }
 
         if (!success) return;
-        if (this.durable && this.state.usageSamples + this.state.quotaRejections !== this.state.completed) {
+        if (ticket.probe && (!ticket.terminal || this.state.providerFailure)) this.stop('PROBE_INCOMPLETE', 1, 0);
+        if ((ticket.probe && !metered) ||
+            (this.durable && this.state.usageSamples + this.state.quotaRejections !== this.state.completed)) {
             this.stop('UNMETERED_USAGE', this.state.usageSamples + this.state.quotaRejections, this.state.completed);
         }
         if (this.state.stop || this.state.providerFailure === 'QUOTA_EXHAUSTED') {
             throw new Error('pi-bridge execution stopped');
         }
         if (ticket.probe) {
-            if (!ticket.terminal || this.state.providerFailure) this.stop('PROBE_INCOMPLETE', 1, 0);
             this.state.probeSucceeded = true;
             this.save();
             this.probe = 'SUCCEEDED';

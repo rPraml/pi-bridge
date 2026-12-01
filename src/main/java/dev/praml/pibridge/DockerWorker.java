@@ -285,6 +285,7 @@ final class DockerWorker {
     }
 
     String resumeFingerprint() throws Failure {
+        verifyCredentials();
         String guards = codingBudget().limits() + "\n" + codingBudget().verification();
         String account = codexAccount();
         resumeAccount = account;

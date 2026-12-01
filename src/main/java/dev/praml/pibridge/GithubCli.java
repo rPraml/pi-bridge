@@ -48,7 +48,7 @@ final class GithubCli {
                 case "preview" -> require(args.length == 6);
                 case "run" -> require((args.length == 10 || args.length == 11) && args[6].matches("[0-9a-f]{64}"));
                 case "reconcile" -> require(args.length == 5);
-                case "resume" -> require(args.length == 8 || args.length == 9);
+                case "resume", "quota-check" -> require(args.length == 8 || args.length == 9);
                 default -> throw new IllegalArgumentException();
             }
             var file = Path.of(args[2]);
@@ -73,8 +73,11 @@ final class GithubCli {
                 new GithubDispatchLoop(file, snapshot, api, git, docker, registry, group, clock, out, err).run(database);
                 return 0;
             }
-            var config = GithubConfig.load(file);
             var database = new QueueDatabase(Path.of(args[3]));
+            if ("resume".equals(command) || "quota-check".equals(command)) {
+                return resume(args, env, out, err, dockerCli, file, database, clock, "quota-check".equals(command));
+            }
+            var config = GithubConfig.load(file);
             var api = GithubApi.configure(env, clock);
             if ("poll".equals(command)) {
                 poll(config, database, api, clock, err, args.length == 5);
@@ -93,9 +96,6 @@ final class GithubCli {
                 }
                 out.println(GithubDispatch.reconcile(api, publication, id));
                 return 0;
-            }
-            if ("resume".equals(command)) {
-                return resume(args, env, out, err, dockerCli, config, api, database, clock);
             }
             int thread = Integer.parseInt(args[5]);
             require(thread > 0);
@@ -218,10 +218,10 @@ final class GithubCli {
             PrintStream out,
             PrintStream err,
             Path dockerCli,
-            GithubConfig config,
-            GithubApi api,
+            Path file,
             QueueDatabase database,
-            Clock clock) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+            Clock clock,
+            boolean unattended) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
         var id = UUID.fromString(args[4]);
         var queue = new TaskQueue(database);
         var initial = queue.status(id);
@@ -234,11 +234,31 @@ final class GithubCli {
         var initialState = initial.task().state();
         boolean suspended = initialState == TaskQueue.State.WAITING_QUOTA;
         boolean active = initialState == TaskQueue.State.RUNNING || initialState == TaskQueue.State.CANCEL_REQUESTED;
-        if (!"owner-confirmed".equals(env.get("PI_BRIDGE_QUOTA_RESUME")) || (!suspended && !active) || (suspended && Instant
-                .parse(info.path("nextProbeAt").stringValue())
+        if ((!suspended && !active) || (!unattended && !"owner-confirmed".equals(env.get("PI_BRIDGE_QUOTA_RESUME")))) {
+            return reportResume(out, initial.task());
+        }
+        var snapshot = unattended ? GithubConfig.trusted(file) : null;
+        if (snapshot != null) {
+            if (!snapshot.config().quotaAvailability()) {
+                return reportResume(out, initial.task());
+            }
+            // The pinned Codex OAuth transport has no reviewed, documented non-generation quota signal.
+            if (!snapshot.config().quotaContinuationFallback()) {
+                err.println("pi-bridge: no supported non-generation Codex quota check; no model request sent");
+                return reportResume(out, initial.task());
+            }
+            if (!"owner-approved".equals(env.get("PI_BRIDGE_GITHUB_ACCEPT_RISK"))) {
+                err.println("pi-bridge: quota continuation requires separate credential-risk acceptance (see GITHUB.md)");
+                return 1;
+            }
+        }
+        if (suspended && ((unattended && !QuotaState.unattendedRemaining(info.path("probeCount").intValue())) || Instant
+                .parse(info.path("nextProbeAt").stringValue(Instant.EPOCH.toString()))
                 .isAfter(clock.instant()))) {
             return reportResume(out, initial.task());
         }
+        var config = snapshot == null ? GithubConfig.load(file) : snapshot.config();
+        var api = GithubApi.configure(env, clock);
         String registryValue = env.get("PI_BRIDGE_QUOTA_REGISTRY");
         require(registryValue != null);
         var registry = QuotaRegistry.directory(Objects.requireNonNull(registryValue));
@@ -248,7 +268,7 @@ final class GithubCli {
         LocalWorker.GithubGate gate = (q, owner) -> {
             var saved = q.transaction(false, connection -> QuotaState.read(connection, id));
             var state = q.status(id).task().state();
-            if (saved == null || state != TaskQueue.State.WAITING_QUOTA || saved.eligible() > clock.millis()) {
+            if (saved == null || state != TaskQueue.State.WAITING_QUOTA || !QuotaState.due(saved, clock.instant(), unattended)) {
                 return null;
             }
             var plan = saved.plan();
@@ -260,12 +280,23 @@ final class GithubCli {
             try (lock) {
                 var store = new GithubStore(q);
                 var intake = new GithubIntake(config, api, store, clock);
-                var selected = find(intake, plan.repository());
-                boolean valid;
+                var selected = findIfPresent(intake, plan.repository());
+                GithubDispatch.LocalScope unchanged = () -> {
+                    var current = continuationConfig(file, snapshot);
+                    var section = selected == null ? null : current.sections().get(selected.section());
+                    if (selected == null || section == null || !plan.fingerprint().equals(dispatch.fingerprint(policy(current,
+                            selected.section(), section, registry)))) {
+                        throw new GithubDispatch.ScopeChanged("quota continuation configuration or Codex account changed");
+                    }
+                    QuotaRegistry.bind(registry, plan.group(), queueRegistration(database, docker), false);
+                };
+                boolean valid = false;
                 try {
-                    dispatch.scope(selected, plan.thread(), store);
-                    String current = dispatch.fingerprint(policy(config, selected, registry));
-                    valid = plan.fingerprint().equals(current) && intake.revalidate(selected, plan.thread(), id, plan.digest());
+                    if (selected != null) {
+                        dispatch.scope(selected, plan.thread(), store);
+                        unchanged.verify();
+                        valid = intake.revalidate(selected, plan.thread(), id, plan.digest());
+                    }
                 } catch (GithubDispatch.ScopeChanged e) {
                     valid = false;
                 } catch (GithubApi.ApiException e) {
@@ -276,18 +307,15 @@ final class GithubCli {
                 }
                 if (!valid) {
                     q.transaction(true, c -> {
-                        String reason = "RESUME_AUTHORIZATION_OR_CONFIGURATION_CHANGED";
-                        var waiting = TaskQueue.State.WAITING_QUOTA;
-                        var paused = TaskQueue.State.PAUSED_RECOVERY;
-                        if (TaskQueue.transition(c, id, waiting, null, paused, null, null, reason)) {
-                            QuotaState.settle(c, id, TaskQueue.State.PAUSED_RECOVERY, null, clock.instant());
-                        }
+                        QuotaState.pause(c, id, "RESUME_AUTHORIZATION_OR_CONFIGURATION_CHANGED", clock.instant());
                         return null;
                     });
                     return null;
                 }
-                dispatch.resumable(task -> revalidate(q, intake, selected, plan.thread(), task, plan.digest()), clock);
-                return q.transaction(true, c -> QuotaState.claim(c, id, saved, owner, clock.instant()));
+                var repository = Objects.requireNonNull(selected);
+                unchanged.verify();
+                dispatch.continuation(task -> revalidate(q, intake, repository, plan.thread(), task, plan.digest()), unchanged, clock);
+                return q.transaction(true, c -> QuotaState.claim(c, id, saved, owner, clock.instant(), unattended));
             }
         };
         var task = new LocalWorker(docker, err).runGithub(database, gate, dispatch::execute);
@@ -297,6 +325,21 @@ final class GithubCli {
             return 0;
         }
         return reportResume(out, status.task());
+    }
+
+    private static GithubConfig continuationConfig(Path file, GithubConfig.@Nullable Snapshot expected) throws IOException {
+        try {
+            if (expected == null) {
+                return GithubConfig.load(file);
+            }
+            var current = GithubConfig.trusted(file);
+            if (expected.fingerprint().equals(current.fingerprint())) {
+                return current.config();
+            }
+        } catch (IOException | IllegalArgumentException | SecurityException ignored) {
+            // Treat unreadable or malformed policy as revoked, without logging configuration contents.
+        }
+        throw new GithubDispatch.ScopeChanged("quota continuation policy changed or is no longer readable");
     }
 
     private static int reportResume(PrintStream out, TaskQueue.Task task) {
@@ -321,11 +364,14 @@ final class GithubCli {
     }
 
     private static String policy(GithubConfig config, GithubIntake.Repository selected, Path registry) {
-        var section = selected.policy();
+        return policy(config, selected.section(), selected.policy(), registry);
+    }
+
+    private static String policy(GithubConfig config, String name, GithubConfig.Section section, Path registry) {
         return JSON
                 .createArrayNode()
                 .add(registry.toString())
-                .add(selected.section())
+                .add(name)
                 .add(JSON.valueToTree(section.repositories().stream().sorted().toList()))
                 .add(JSON.valueToTree(section.users().stream().sorted().toList()))
                 .add(JSON.valueToTree(section.teams().stream().sorted().toList()))
@@ -337,12 +383,14 @@ final class GithubCli {
 
     private static GithubIntake.Repository find(GithubIntake intake,
             String repository) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
-        return intake
-                .resolve()
-                .stream()
-                .filter(repo -> repo.configured().equals(repository))
-                .findFirst()
-                .orElseThrow(IllegalArgumentException::new);
+        var selected = findIfPresent(intake, repository);
+        require(selected != null);
+        return Objects.requireNonNull(selected);
+    }
+
+    private static GithubIntake.@Nullable Repository findIfPresent(GithubIntake intake,
+            String repository) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+        return intake.resolve().stream().filter(repo -> repo.configured().equals(repository)).findFirst().orElse(null);
     }
 
     private static void poll(GithubConfig config,

@@ -20,6 +20,8 @@ import static dev.praml.pibridge.TaskQueue.sql;
  */
 final class QuotaState {
     private static final long CADENCE = Duration.ofMinutes(15).toMillis();
+    // Includes manual continuations: switching modes cannot replenish unattended attempts.
+    private static final int MAX_UNATTENDED_PROBES = 3;
 
     private QuotaState() {
     }
@@ -28,7 +30,7 @@ final class QuotaState {
     }
 
     record Saved(Plan plan, long generation, @Nullable String seal, @Nullable String balance, long eligible, long waiting, long waitSince,
-                 int probes) {
+                 int probes, long sealedGeneration, long reportedGeneration) {
     }
 
     record Settlement(long generation, @Nullable String seal, @Nullable String balance, @Nullable ObjectNode diagnostics, long now,
@@ -106,7 +108,22 @@ final class QuotaState {
             var plan = new Plan(rows.getString("slot"), rows.getString("quota_group"), // scope
                     rows.getString("repository"), rows.getInt("thread"), rows.getString("digest"), rows.getString("fingerprint"));
             return new Saved(plan, rows.getLong("generation"), rows.getString("seal"), rows.getString("balance"), // checkpoint
-                    rows.getLong("eligible"), rows.getLong("waiting"), rows.getLong("wait_since"), rows.getInt("probes"));
+                    rows.getLong("eligible"), rows.getLong("waiting"), rows.getLong("wait_since"), rows.getInt("probes"),
+                    rows.getLong("sealed_generation"), rows.getLong("reported_generation"));
+        }
+    }
+
+    static boolean unattendedRemaining(int probes) {
+        return probes < MAX_UNATTENDED_PROBES;
+    }
+
+    static boolean due(Saved saved, Instant now, boolean unattended) {
+        return saved.eligible <= now.toEpochMilli() && (!unattended || unattendedRemaining(saved.probes));
+    }
+
+    static void pause(Connection connection, UUID id, String reason, Instant now) throws SQLException {
+        if (TaskQueue.transition(connection, id, WAITING_QUOTA, null, PAUSED_RECOVERY, null, null, reason)) {
+            settle(connection, id, PAUSED_RECOVERY, null, now);
         }
     }
 
@@ -114,14 +131,20 @@ final class QuotaState {
             UUID id,
             Saved expected,
             String owner,
-            Instant clock) throws SQLException {
+            Instant clock,
+            boolean unattended) throws SQLException {
         long now = clock.toEpochMilli();
-        var saved = read(connection, id);
-        if (!expected.equals(saved) || expected.seal == null || expected.balance == null || expected.eligible > now) {
+        if (!expected.equals(read(connection, id)) || !due(expected, clock, unattended)
+                || !available(connection, expected.plan.group, now) || TaskQueue.publication(connection, id) != null) {
             return null;
         }
-        if (!available(connection, expected.plan.group, now) // Lease and task state are fenced in the same transaction.
-                || !TaskQueue.transition(connection, id, WAITING_QUOTA, null, RUNNING, owner, null, "QUOTA_PROBE_CLAIMED")) {
+        if (expected.seal == null || expected.balance == null || expected.sealedGeneration != expected.generation
+                || expected.reportedGeneration != expected.generation) {
+            pause(connection, id, "RESUME_CHECKPOINT_MISSING", clock);
+            return null;
+        }
+        String reason = unattended ? "QUOTA_FALLBACK_CLAIMED" : "QUOTA_PROBE_CLAIMED";
+        if (!TaskQueue.transition(connection, id, WAITING_QUOTA, null, RUNNING, owner, null, reason)) {
             return null;
         }
         try (var stmt = sql(connection, """
@@ -208,16 +231,14 @@ final class QuotaState {
             }
             doc.put("nextProbeAt", Instant.ofEpochMilli(eligibility).toString());
         }
-        String details = "SELECT diagnostics, sealed_generation, reported_generation FROM quota_task WHERE task = ?";
+        if (saved.sealedGeneration > 0) {
+            doc.put("sealedGeneration", saved.sealedGeneration);
+        }
+        doc.put("latestAccountingUncertain", saved.reportedGeneration != saved.generation);
+        String details = "SELECT diagnostics FROM quota_task WHERE task = ?";
         try (var stmt = sql(connection, details, id.toString()); var rows = stmt.executeQuery()) {
             if (rows.next()) {
                 var diagnostics = rows.getString(1);
-                long sealed = rows.getLong(2);
-                long reported = rows.getLong(3);
-                if (sealed > 0) {
-                    doc.put("sealedGeneration", sealed);
-                }
-                doc.put("latestAccountingUncertain", reported != saved.generation);
                 if (diagnostics != null) {
                     var execution = JSON.readTree(diagnostics);
                     var counts = execution.path("observed");

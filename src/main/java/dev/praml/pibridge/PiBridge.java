@@ -31,10 +31,10 @@ public final class PiBridge {
                    java -jar pi-bridge-0.0.6-SNAPSHOT.jar github preview config.yaml /absolute/queue-dir owner/repo thread
                    java -jar pi-bridge-0.0.6-SNAPSHOT.jar github run config.yaml /absolute/queue-dir owner/repo thread
                        digest base-sha image [timeout-seconds] test-argv-json
-                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar github resume config.yaml /absolute/queue-dir task-id
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar github resume|quota-check config.yaml /absolute/queue-dir task-id
                        base-commit image [seconds] '["test-command","argument"]'
                    java -jar pi-bridge-0.0.6-SNAPSHOT.jar github reconcile config.yaml /absolute/queue-dir task-id
-            GitHub resume inspects state unless PI_BRIDGE_QUOTA_RESUME=owner-confirmed (see GITHUB.md).
+            GitHub resume inspects state unless PI_BRIDGE_QUOTA_RESUME=owner-confirmed. quota-check is off by default (see GITHUB.md).
             Queue commands use SQLite JNI; use --enable-native-access=ALL-UNNAMED before -jar.""";
 
     private PiBridge() {
@@ -55,7 +55,9 @@ public final class PiBridge {
             caller.interrupt();
             try {
                 boolean docker = args.length > 1 && "worker".equals(args[0]) && "docker".equals(args[1]);
-                boolean github = args.length > 1 && "github".equals(args[0]) && List.of("run", "resume", "dispatch").contains(args[1]);
+                boolean github = args.length > 1 && "github".equals(args[0]) && List
+                        .of("run", "resume", "dispatch", "quota-check")
+                        .contains(args[1]);
                 cleaned.await(docker || github ? 18 : 6, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();

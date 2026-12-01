@@ -100,6 +100,20 @@ class GithubConfigTest {
         assertThrows(GithubDispatchLoop.Disabled.class, () -> GithubDispatchLoop.enabled(file));
     }
 
+    @Test
+    void quotaAvailabilityAndFallbackAreIndependentOfNewWorkAndRiskAcceptance() throws IOException {
+        var defaults = load(VALID);
+        assertFalse(defaults.quotaAvailability());
+        assertFalse(defaults.quotaContinuationFallback());
+        var enabled = load(VALID + "quota-availability: owner-enabled\nquota-continuation-fallback: owner-approved\n");
+        assertTrue(enabled.quotaAvailability());
+        assertTrue(enabled.quotaContinuationFallback());
+        assertFalse(enabled.riskAccepted());
+        assertNull(enabled.dispatch());
+        assertInvalid(VALID + "quota-availability: true\n");
+        assertInvalid(VALID + "quota-continuation-fallback: owner-enabled\n");
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"poll-interval: 0s", "poll-interval: -1s", "poll-interval: PT1H0.001S", // poll bounds
             "debounce: -1ns", "debounce: 3600001ms", "debounce: 999999999999999999999d", // debounce bounds
