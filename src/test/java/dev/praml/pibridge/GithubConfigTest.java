@@ -66,6 +66,36 @@ class GithubConfigTest {
         assertEquals(Set.of(), config.excludedUsers());
     }
 
+    @Test
+    void automaticScopeIsSeparateAndRequiresAProtectedLocalFile() throws Exception {
+        var defaults = load(VALID);
+        assertFalse(defaults.riskAccepted());
+        assertNull(defaults.dispatch());
+        assertTrue(Objects.requireNonNull(defaults.sections().get(SECTION)).automaticBases().isEmpty());
+
+        String base = "a".repeat(40);
+        String optIn = "    automatic-dispatch: {Org/Repo: " + base + "}\n";
+        String profile = """
+                automatic-dispatch-risk-acceptance: owner-approved
+                automatic-dispatch:
+                  image: reviewed:local
+                  model: openai-codex/test-model
+                  verification-argv: [/usr/bin/env, -u, PI_CODING_AGENT_DIR, mvn, -o, verify]
+                """;
+        Path file = Files.writeString(temp.resolve("trusted.yaml"), VALID + optIn + profile);
+        var snapshot = GithubDispatchLoop.enabled(file);
+        assertEquals(base, Objects.requireNonNull(snapshot.config().sections().get(SECTION)).automaticBases().get("org/repo"));
+        assertEquals(List.of("/usr/bin/env", "-u", "PI_CODING_AGENT_DIR", "mvn", "-o", "verify"),
+                Objects.requireNonNull(snapshot.config().dispatch()).verification());
+        assertInvalid(VALID + optIn.replace("Org/Repo", "Org/Unlisted") + profile);
+        assertInvalid(VALID + optIn.replace(base, "invalid-base") + profile);
+        assertInvalid(VALID + optIn + profile.replace("owner-approved", "true"));
+        var alias = Files.createSymbolicLink(temp.resolve("alias.yaml"), file);
+        assertThrows(GithubDispatchLoop.Disabled.class, () -> GithubDispatchLoop.enabled(alias));
+        Files.createLink(temp.resolve("shared.yaml"), file);
+        assertThrows(GithubDispatchLoop.Disabled.class, () -> GithubDispatchLoop.enabled(file));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"poll-interval: 0s", "poll-interval: -1s", "poll-interval: PT1H0.001S", // poll bounds
             "debounce: -1ns", "debounce: 3600001ms", "debounce: 999999999999999999999d", // debounce bounds

@@ -91,12 +91,20 @@ final class LocalWorker {
         return runGithub(database, gate, (queue, claim) -> execute(claim));
     }
 
-    /**
-     * A single reviewed claim; never visits the regular backlog.
-     */
+    @FunctionalInterface
+    interface GithubSettled {
+        void report(TaskQueue queue, TaskQueue.Task task) throws IOException, SQLException, TaskQueue.Refusal;
+    }
+
     TaskQueue.@Nullable Task runGithub(QueueDatabase database,
             GithubGate gate,
             GithubAttempt work) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+        return runGithub(database, gate, work, null);
+    }
+
+    // Hold the worker lock across recovery, idle polling and every isolated attempt. Never visit the regular backlog.
+    TaskQueue.@Nullable Task runGithub(QueueDatabase database, GithubGate gate, GithubAttempt work, @Nullable GithubSettled settled)
+            throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
         if (concurrency != 1) {
             throw new IllegalStateException();
         }
@@ -109,36 +117,49 @@ final class LocalWorker {
             } else {
                 docker.prepare(queue);
             }
-            var claim = gate.claim(queue, owner);
-            if (claim == null) {
-                return null;
-            }
-            var attempt = new Attempt(claim, () -> work.execute(queue, claim));
-            active.add(attempt);
-            try {
+            while (true) {
                 checkInterrupted();
-                if (!queue.cancellationRequests(owner).contains(claim.id())) {
-                    checkInterrupted();
-                    attempt.thread.start();
+                var claim = gate.claim(queue, owner);
+                if (claim == null) {
+                    return null;
                 }
-                err.println("pi-bridge: supervised GitHub task " + claim.id());
-                while (attempt.thread.isAlive()) {
-                    if (queue.cancellationRequests(owner).contains(claim.id())) {
-                        attempt.interrupt();
-                    }
-                    attempt.thread.join(Duration.ofMillis(100));
+                var task = githubAttempt(queue, claim, work, settled != null);
+                if (settled == null) {
+                    return task;
                 }
-                finish(queue, attempt, false);
-                return queue.status(claim.id()).task();
-            } catch (InterruptedException e) {
-                stopAttempts();
-                finish(queue, attempt, true);
-                throw e;
-            } finally {
-                stopAttempts();
+                settled.report(queue, task);
             }
         } finally {
             releaseWhenQuiescent(lock);
+        }
+    }
+
+    private TaskQueue.Task githubAttempt(TaskQueue queue, TaskQueue.Claim claim, GithubAttempt work, boolean automatic)
+            throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+        var attempt = new Attempt(claim, () -> work.execute(queue, claim));
+        active.add(attempt);
+        try {
+            checkInterrupted();
+            if (!queue.cancellationRequests(owner).contains(claim.id())) {
+                checkInterrupted();
+                attempt.thread.start();
+            }
+            err.println("pi-bridge: " + (automatic ? "automatic" : "supervised") + " GitHub task " + claim.id());
+            while (attempt.thread.isAlive()) {
+                if (queue.cancellationRequests(owner).contains(claim.id())) {
+                    attempt.interrupt();
+                }
+                attempt.thread.join(Duration.ofMillis(100));
+            }
+            finish(queue, attempt, false);
+            return queue.status(claim.id()).task();
+        } catch (InterruptedException e) {
+            stopAttempts();
+            finish(queue, attempt, true);
+            throw e;
+        } finally {
+            stopAttempts();
+            active.remove(attempt);
         }
     }
 

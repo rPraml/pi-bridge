@@ -44,13 +44,25 @@ final class GithubCli {
             String command = args[1];
             switch (command) {
                 case "poll" -> require(args.length == 4 || (args.length == 5 && "--once".equals(args[4])));
+                case "dispatch" -> require(args.length == 4);
                 case "preview" -> require(args.length == 6);
                 case "run" -> require((args.length == 10 || args.length == 11) && args[6].matches("[0-9a-f]{64}"));
                 case "reconcile" -> require(args.length == 5);
                 case "resume" -> require(args.length == 8 || args.length == 9);
                 default -> throw new IllegalArgumentException();
             }
-            var config = GithubConfig.load(Path.of(args[2]));
+            var file = Path.of(args[2]);
+            if ("dispatch".equals(command)) {
+                var snapshot = GithubDispatchLoop.enabled(file);
+                var settings = Objects.requireNonNull(snapshot.config().dispatch());
+                var docker = DockerWorker.githubAutomatic(settings, env, dockerCli);
+                var api = GithubApi.configure(env, clock);
+                var git = new GithubGit(api, env.getOrDefault("PI_BRIDGE_GIT", "/usr/bin/git"));
+                var database = new QueueDatabase(Path.of(args[3]));
+                new GithubDispatchLoop(file, snapshot, api, git, docker, clock, out, err).run(database);
+                return 0;
+            }
+            var config = GithubConfig.load(file);
             var database = new QueueDatabase(Path.of(args[3]));
             var api = GithubApi.configure(env, clock);
             if ("poll".equals(command)) {
@@ -129,7 +141,7 @@ final class GithubCli {
         } catch (DockerWorker.InvalidOptions e) {
             err.println("pi-bridge: " + e.getMessage());
             return 2;
-        } catch (DockerWorker.Failure e) {
+        } catch (DockerWorker.Failure | GithubDispatchLoop.Disabled e) {
             err.println("pi-bridge: " + e.getMessage());
             return 1;
         } catch (IllegalArgumentException e) {
@@ -281,7 +293,7 @@ final class GithubCli {
         return task.state() == TaskQueue.State.WAITING_QUOTA ? 0 : 1;
     }
 
-    private static boolean revalidate(TaskQueue queue,
+    static boolean revalidate(TaskQueue queue,
             GithubIntake intake,
             GithubIntake.Repository repository,
             int thread,
@@ -345,15 +357,8 @@ final class GithubCli {
                     throw e;
                 }
                 report(e, err);
-                var retry = clock.instant().plus(ERROR_DELAY);
-                if (e instanceof GithubApi.ApiException failure) {
-                    var suggested = failure.retryAt();
-                    if (suggested.isPresent() && suggested.get().isAfter(retry)) {
-                        retry = suggested.get();
-                    }
-                }
-                var resume = retry;
-                due.replaceAll((section, at) -> at.isAfter(resume) ? at : resume);
+                var retry = retryAt(clock, e);
+                due.replaceAll((section, at) -> at.isAfter(retry) ? at : retry);
             }
             if (once) {
                 return;
@@ -425,8 +430,20 @@ final class GithubCli {
         return 1;
     }
 
-    private static void report(Exception e, PrintStream err) {
+    static Instant retryAt(Clock clock, Exception e) {
+        var retry = clock.instant().plus(ERROR_DELAY);
         if (e instanceof GithubApi.ApiException failure) {
+            return failure.retryAt().filter(at -> at.isAfter(retry)).orElse(retry);
+        }
+        return retry;
+    }
+
+    static void report(Exception e, PrintStream err) {
+        if (e instanceof GithubDispatch.ScopeChanged changed) {
+            err.println("pi-bridge: " + changed.getMessage() + "; no dispatch");
+        } else if (e instanceof TaskQueue.Refusal refusal) {
+            err.println("pi-bridge: " + refusal.getMessage());
+        } else if (e instanceof GithubApi.ApiException failure) {
             err.println("pi-bridge: GitHub request failed (HTTP " + failure.statusCode() + "); no dispatch on API uncertainty");
         } else {
             err.println("pi-bridge: GitHub operation failed; check the host login, repository scope and reviewed base");

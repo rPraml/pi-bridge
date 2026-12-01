@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise the full supervised CLI in real Docker without GitHub or model credentials."""
+"""Exercise supervised and automatic dispatch without GitHub or model credentials."""
 
 from base64 import b64decode
+from datetime import datetime, timezone
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -51,6 +53,8 @@ if url in args:
             sys.exit(1)
 else:
     assert 'fetch' not in args and 'push' not in args
+    if 'commit-tree' in args and (root / 'git-fault').read_text() == 'preflight':
+        (root / 'candidate-built').touch()
 os.execv('/usr/bin/git', ['/usr/bin/git', *args])
 '''
 
@@ -69,8 +73,18 @@ class Routes(BaseHTTPRequestHandler):
     log_message = FIXTURE["Routes"].log_message
     reply = FIXTURE["Routes"].reply
 
+    def date_time_string(self, timestamp=None):
+        fixture_date = getattr(self.server, 'fixture_date', None)
+        return fixture_date if fixture_date is not None else super().date_time_string(timestamp)
+
     def do_GET(self):
         path = urlsplit(self.path).path
+        if hasattr(self.server, 'gets'):
+            self.server.gets.append(path)
+        change = getattr(self.server, 'preflight_change', None)
+        if change is not None and path == change[0] and change[1].exists():
+            self.server.preflight_change = None
+            change[2]()
         if path.startswith(ID + "/git/ref/heads/"):
             branch = "refs/" + path.removeprefix(ID + "/git/ref/")
             ref = command("/usr/bin/git", f"--git-dir={self.server.remote}", "rev-parse", "--verify", branch)
@@ -154,6 +168,7 @@ parent=fixture/parent/1/parent-1.pom
 grep -q trusted-image "/maven-local/$parent"
 ! (printf poison >> "/opt/pi-bridge/maven-seed/$parent") 2>/dev/null || exit 9
 test -w "/maven-local/$parent"
+if [ -f auto-block ]; then sleep 60; fi
 case "$1" in
   ok) mvn -o -B -ntp validate; printf 'SYNTHETIC_SUCCESS_OUTPUT' ;;
   fail)
@@ -255,6 +270,9 @@ esac
     server.edit_during_reactions = None
     server.lose_pull = False
     comments = iter(range(21, 100))
+    if AUTOMATIC_ONLY:
+        automatic(work, server, env, bridge, image, config, auth, credentials, base, call, docker)
+        return
     call("github", "poll", config, queue, "--once")
     if not synthetic and QUOTA_ONLY:
         quota_resume(work, server, env, bridge, image, config, queue, auth, base, run_args, setup, status, call, reconcile, synthetic)
@@ -394,6 +412,189 @@ esac
     assert not command(docker, "volume", "ls", "-q", "--filter", f"name=pibridge-cache-{scope}", check=True).stdout.strip()
     server.lose_pull = False
     quota_resume(work, server, env, bridge, image, config, queue, auth, base, run_args, setup, status, call, reconcile, synthetic)
+    if not synthetic:
+        automatic(work, server, env, bridge, image, config, auth, credentials, base, call, docker)
+
+
+def automatic(work, server, env, bridge, image, config, auth, credentials, base, call, docker):
+    queue = work / "automatic-queue"
+    args = ("github", "dispatch", config, queue)
+    intake = f'''github:
+  fixture:
+    repositories: [fixture/demo, fixture/other]
+    authorization: {{users: [alice]}}
+    poll-interval: 250ms
+    debounce: 0s
+    automatic-dispatch: {{fixture/demo: '{base}'}}
+'''
+    profile = (f"automatic-dispatch:\n  image: '{image}'\n  model: openai-codex/gpt-6.2-sol\n"
+               "  verification-argv: ['./verify.sh', ok]\n  timeout-seconds: 30\n")
+    accepted = "automatic-dispatch-risk-acceptance: owner-approved\n" + profile + intake
+    disabled = accepted.replace("owner-approved", "disabled")
+    other = "/repos/fixture/other"
+    server.routes.update({other: {"id": 51, "full_name": "fixture/other"}, other + "/issues": [],
+                          REPO + "/issues": [FIXTURE["THREAD"]]})
+    server.gets = []
+    epoch = 1893456000
+    server.fixture_date = formatdate(epoch, usegmt=True)
+    # The per-invocation gate cannot substitute for persistent acceptance, or vice versa.
+    for invalid in (profile + intake, disabled, accepted.replace("owner-approved", "yes"),
+                    accepted[:accepted.rindex("    automatic-dispatch:")]):
+        config.write_text(invalid)
+        call(*args, expected=1)
+    config.write_text(accepted)
+    config.chmod(0o666)
+    call(*args, expected=1)
+    config.chmod(0o600)
+    assert not server.gets and not queue.exists()
+    env.pop("PI_BRIDGE_GITHUB_ACCEPT_RISK", None)
+    call("github", "run", config, queue, "fixture/demo", "7", "0" * 64, base, image, '["./verify.sh","ok"]', expected=1)
+    env["PI_BRIDGE_DOCKER_MODEL"] = "ignored invalid model selector"  # ignored in automatic mode
+    env.pop("PI_BRIDGE_CODING_BUDGET", None)
+
+    def ts(offset):
+        return datetime.fromtimestamp(epoch + offset, timezone.utc).isoformat(timespec="seconds")
+
+    def add(number, text, offset, reaction=False):
+        author = FIXTURE["OTHER"] if reaction else FIXTURE["ALICE"]
+        item = FIXTURE["comment"](number, author, text, ts(offset))
+        path = REPO + f"/issues/comments/{number}"
+        if reaction:
+            item["reactions"] = {"+1": 1}
+            server.routes[path + "/reactions"] = [{"id": number + 500, "content": "+1", "user": FIXTURE["ALICE"],
+                                                   "created_at": ts(offset + 1)}]
+        listing.append(item)
+        server.routes.update({REPO + "/issues/comments": list(listing), REPO + "/issues/7/comments": list(listing), path: item})
+        return path
+
+    def query(sql, *params):
+        with sqlite3.connect(queue / "queue.sqlite") as db:
+            return db.execute(sql, params).fetchall()
+
+    def task(number):
+        rows = query("SELECT t.id, t.state FROM tasks t JOIN github_revision r ON t.id = r.task WHERE r.source = ?", number)
+        return rows[0] if rows else (None, None)
+
+    processes = []
+
+    def launch():
+        log = work / f"automatic-{len(processes)}.log"
+        with log.open("w") as stream:
+            proc = subprocess.Popen([*bridge, *args], env=env, stdout=stream, stderr=stream, text=True)
+        processes.append((proc, log))
+        return proc, log
+
+    def until(worker, condition):
+        proc, log = worker
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if condition():
+                return
+            assert proc.poll() is None, log.read_text()
+            time.sleep(.05)
+        raise AssertionError(log.read_text())
+
+    def stop(worker):
+        proc, log = worker
+        proc.terminate()
+        assert proc.wait(timeout=23) in (130, -15, 143), log.read_text()
+
+    def state(worker, number, expected):
+        until(worker, lambda: task(number)[1] == expected)
+        return task(number)[0]
+
+    def get_status(id):
+        return call("status", queue, id)
+
+    listing = []
+    call("github", "poll", config, queue, "--once")
+    add(1000, "old pending manual work", 1)
+    call("github", "preview", config, queue, "fixture/demo", "7")
+    server.gets.clear()
+    server.fixture_date = formatdate(epoch + 10, usegmt=True)
+    start_pushes = len((work / "pushes").read_text().splitlines())
+    marker = work / "candidate-built"
+    fault = work / "git-fault"
+    try:
+        worker = launch()
+        until(worker, lambda: query("SELECT since FROM github_automatic") == [(ts(10).replace('+00:00', 'Z'),)])
+        call(*args, expected=1)  # worker lock is held even when idle
+        assert task(1000) == (None, None)
+        assert other + "/issues" not in server.gets
+        add(1001, "automatic first", 11, reaction=True)
+        first = state(worker, 1001, "SUCCEEDED")
+        status = get_status(first)
+        assert status["audit"][0]["reason"] == "GITHUB_AUTOMATIC_CLAIM"
+        assert status["result"]["baseCommit"] == base and status["result"]["threadNotified"]
+        assert task(1000) == (None, None)  # the old manual-only revision was not batched
+        stop(worker)
+
+        # A moved base prevents claim, even with an approval newer than the activation cutoff.
+        add(1002, "automatic after restart", 15)
+        head = get_status(first)["result"]["commit"]
+        git(f"--git-dir={server.remote}", "update-ref", "refs/heads/main", head)
+        worker = launch()
+        until(worker, lambda: "reviewed commit or write access changed" in worker[1].read_text())
+        stop(worker)
+        assert task(1002) == (None, None)
+        git(f"--git-dir={server.remote}", "update-ref", "refs/heads/main", base)
+        worker = launch()
+        state(worker, 1002, "SUCCEEDED")  # an unchanged scope keeps its admission cutoff across restart
+        assert task(1001) == (first, "SUCCEEDED")
+
+        reaction_path = add(1003, "automatic approval removed", 17, reaction=True) + "/reactions"
+        fault.write_text("preflight")
+        server.preflight_change = (reaction_path, marker, lambda: server.routes.update({reaction_path: []}))
+        denied = state(worker, 1003, "FAILED")
+        assert get_status(denied)["audit"][-1]["reason"] == "GITHUB_PREFLIGHT"
+        assert len((work / "pushes").read_text().splitlines()) == start_pushes + 2
+        fault.write_text("")
+
+        scope = query("SELECT scope FROM docker_worker")[0][0]
+        filters = ("--filter", f"label=dev.praml.pi-bridge.queue={scope}")
+        for number, crash in [(1004, True), (1007, False)]:
+            add(number, "automatic blocked", number - 985)
+            running = state(worker, number, "RUNNING")
+            until(worker, lambda: command(docker, "ps", *filters, "--format", "{{.Names}}").stdout.strip().endswith("-test"))
+            if crash:
+                # A hard kill leaves a running claim and a scoped orphan for startup recovery.
+                worker[0].kill()
+                worker[0].wait(timeout=10)
+                worker = launch()
+                assert state(worker, number, "INTERRUPTED") == running
+            else:
+                stop(worker)
+                assert task(number) == (running, "INTERRUPTED")
+                assert get_status(running)["audit"][-1]["reason"] == "WORKER_STOPPED"
+                worker = launch()
+            assert not command(docker, "ps", "-aq", *filters, check=True).stdout.strip()
+
+        fault.write_text("lost")
+        add(1005, "automatic uncertain push", 21)
+        assert worker[0].wait(timeout=35) == 1, worker[1].read_text()
+        lost, terminal = task(1005)
+        assert terminal == "FAILED" and get_status(lost)["audit"][-1]["reason"] == "GITHUB_PUSH"
+        assert call("github", "reconcile", config, queue, lost)["branchPresent"]
+        assert len((work / "pushes").read_text().splitlines()) == start_pushes + 3
+        fault.write_text("preflight")
+        marker.unlink()
+        path = add(1006, "automatic acceptance removed", 23)
+        server.preflight_change = (path, marker, lambda: config.write_text(disabled))
+        worker = launch()
+        assert worker[0].wait(timeout=35) == 1, worker[1].read_text()
+        refused, terminal = task(1006)
+        assert terminal == "FAILED", worker[1].read_text()
+        audit = get_status(refused)["audit"]
+        assert audit[-1]["reason"] == "GITHUB_PUBLICATION_FENCE", audit
+        assert query("SELECT since FROM github_automatic") == []
+        assert len((work / "pushes").read_text().splitlines()) == start_pushes + 3
+        assert auth.read_text() == credentials
+        assert query("SELECT COUNT(*) FROM tasks") == [(7,)]
+    finally:
+        for proc, log in processes:
+            if proc.poll() is None:
+                stop((proc, log))
+    print("Automatic GitHub dispatch passed: acceptance and opt-in, exact fresh work, restart, revocation and uncertain writes")
 
 
 def quota_resume(work, server, env, bridge, image, config, queue, auth, base, run_args, setup, status, call, reconcile, synthetic):
@@ -608,11 +809,12 @@ if __name__ == "__main__":
         service = Thread(target=server.serve_forever, daemon=True)
         service.start()
         QUOTA_ONLY = sys.argv[1] == "--quota-only"
+        AUTOMATIC_ONLY = sys.argv[1] == "--synthetic-docker-auto"
         cmd = sys.argv[2:] if not QUOTA_ONLY else sys.argv[3:]
         image = sys.argv[1] if not QUOTA_ONLY else sys.argv[2]
         try:
             with socket.socket(socket.AF_UNIX) as fixture_socket:
-                synthetic = image == "--synthetic-docker"
+                synthetic = image in ("--synthetic-docker", "--synthetic-docker-auto")
                 if synthetic:
                     fixture_socket.bind(str(Path(temp) / "docker.sock"))
                 smoke(Path(temp), server, "synthetic:local" if synthetic else image, cmd, synthetic)

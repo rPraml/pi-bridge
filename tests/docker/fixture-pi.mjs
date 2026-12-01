@@ -238,6 +238,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         fs.writeFileSync(auth, "synthetic refresh stays in the container");
         const approved = JSON.parse(message.slice(message.indexOf("\n{") + 1)).approvedComments;
         assert.equal(approved.length, 1);
+        if (approved[0].text.startsWith("automatic ")) {
+            assert.equal(process.argv[process.argv.indexOf("--model") + 1], "openai-codex/gpt-6.2-sol");
+        }
         const budget = globalThis.piBridgeBudget;
         assert(budget);
         budget.clock = () => budget.started + 1;
@@ -273,6 +276,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         } else {
             fs.writeFileSync("result.txt", "changed\n");
             fs.writeFileSync("binary.dat", Buffer.from([0, 1, 200, 255]));
+            if (approved[0].text === "automatic blocked") fs.writeFileSync("auto-block", "fixture\n");
         }
     } else if (op === "block") {
         spawn("sleep", ["180"], { detached: true, stdio: "ignore" }).unref();

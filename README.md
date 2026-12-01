@@ -1,7 +1,7 @@
 # pi-bridge
 A self-hosted Java orchestration service for the Pi coding agent. GitHub issues and MCP clients share one controlled task queue. Security and human approval are core requirements.
 
-Status: **0.0.5 development — local RPC, durable queue, opt-in Docker worker and supervised GitHub coding to a draft PR**. Java 25, a Spring Boot 4 Maven build, executable JAR and Linux GraalVM Native Image, with no application context or server. Licensed under [Apache-2.0](LICENSE).
+Status: **0.0.6 development — local RPC, durable queue, opt-in Docker worker, and default-off GitHub dispatch to verified draft PRs**. Java 25, a Spring Boot 4 Maven build, executable JAR and Linux GraalVM Native Image, with no application context or server. Licensed under [Apache-2.0](LICENSE).
 
 ## Build and run
 
@@ -10,7 +10,7 @@ Requires a Java 25 JDK and installed Maven 3.9+. The build uses the published [B
 ```sh
 mvn -B -ntp clean verify
 node --test tests/execution-budget.test.mjs  # Node.js 22+; no model, Pi or credentials
-java -jar target/pi-bridge-0.0.5-SNAPSHOT.jar --help
+java -jar target/pi-bridge-0.0.6-SNAPSHOT.jar --help
 ```
 
 With a Java 25 GraalVM JDK (`JAVA_HOME` and `PATH` set; CI uses GraalVM Community 25.0.2), a Linux C toolchain and zlib development headers:
@@ -28,12 +28,12 @@ Use a **trusted** Pi executable at an absolute path. The child uses a fixed argu
 
 ```sh
 # Local state probe; no model invocation.
-java -jar target/pi-bridge-0.0.5-SNAPSHOT.jar state /absolute/path/to/pi 10
+java -jar target/pi-bridge-0.0.6-SNAPSHOT.jar state /absolute/path/to/pi 10
 
 # One prompt, read as UTF-8 to stdin EOF; requires a dedicated test model configuration.
 printf '%s\n' 'Reply with one word.' | \
   PI_BRIDGE_AGENT_DIR=/absolute/path/to/test-agent-config \
-  java -jar target/pi-bridge-0.0.5-SNAPSHOT.jar prompt /absolute/path/to/pi 30
+  java -jar target/pi-bridge-0.0.6-SNAPSHOT.jar prompt /absolute/path/to/pi 30
 ```
 
 Run real Pi smoke tests only with explicit owner approval and without production credentials. `PI_BRIDGE_AGENT_DIR` is optional; without it Pi gets an empty configuration directory. If used, point it at a dedicated, trusted test profile, not your normal Pi configuration. Pi can read and modify that directory and may contact the configured model provider. Never put secrets in prompts or treat model text as trusted. Extensions, built-in tools, skills, prompt templates, themes, project context files and session persistence are disabled in the launch arguments.
@@ -42,7 +42,7 @@ Run real Pi smoke tests only with explicit owner approval and without production
 
 ## Supervised GitHub workflow
 
-See [host `gh` setup, comment approvals, exact-digest preview and dispatch](GITHUB.md). Polling never launches Pi. A foreground operator can approve one batch, one base commit, one trusted image and an offline verifier. The GitHub timeout defaults to one hour per container and can be overridden. [Seed a Maven cache in the trusted image](GITHUB.md#offline-maven-verification) to run Maven offline with a fresh private copy in each container. The bridge runs the coding and verification steps in separate containers, then pushes a new task branch and opens a draft PR from the trusted host. It cannot merge, release or deploy. **Do not enable a real run without explicit owner approval of the repository, model credential exposure and isolation risks.** No new tasks are claimed unattended. For a reviewed task, [opt-in quota suspension and resumption](GITHUB.md#opt-in-quota-suspension-18) can preserve a private workspace and resume the same authorized Pi session after explicit operator confirmation. Quota inspection never starts Pi.
+See [host `gh` setup, comment approvals, exact-digest preview and dispatch](GITHUB.md). Polling never launches Pi. A foreground operator can approve one batch, one base commit, one trusted image and an offline verifier. The GitHub timeout defaults to one hour per container and can be overridden. [Seed a Maven cache in the trusted image](GITHUB.md#offline-maven-verification) to run Maven offline with a fresh private copy in each container. The bridge runs the coding and verification steps in separate containers, then pushes a new task branch and opens a draft PR from the trusted host. It cannot merge, release or deploy. **Do not enable a real run without explicit owner approval of the repository, model credential exposure and isolation risks.** The separate [automatic dispatch loop](GITHUB.md#automatic-dispatch-006) is off by default and requires both persistent local risk acceptance and explicit per-repository opt-in. The supervised command retains its own invocation-level acknowledgement. For a reviewed task, [opt-in quota suspension and resumption](GITHUB.md#opt-in-quota-suspension-18) can preserve a private workspace and resume the same authorized Pi session after explicit operator confirmation. Quota inspection never starts Pi.
 
 ## Local queue
 
@@ -51,7 +51,7 @@ Use only **trusted local prompts**, a trusted executable, and (if needed) a dedi
 ```sh
 # The parent must exist. Use a private parent you control on a local Linux filesystem.
 q="$HOME/pi-bridge-local-queue"
-bridge() { java --enable-native-access=ALL-UNNAMED -jar target/pi-bridge-0.0.5-SNAPSHOT.jar "$@"; }
+bridge() { java --enable-native-access=ALL-UNNAMED -jar target/pi-bridge-0.0.6-SNAPSHOT.jar "$@"; }
 
 printf '%s\n' 'Reply with one word.' | bridge submit "$q" local-example-1
 bridge list "$q"
@@ -73,7 +73,7 @@ bridge worker run "$q" /absolute/path/to/pi 30 1
 
 ## Docker worker (supervised, opt-in)
 
-Use this mode for **trusted, locally approved tasks** that need coding tools. The bridge and SQLite stay on the Linux host. This local worker mode adds no service, scheduler, external submissions or automatic Git writes by the bridge. GitHub dispatch is a separate foreground command. Keep using `worker run` for the original local, tools-disabled mode; use a **separate queue** for Docker.
+Use this mode for **trusted, locally approved tasks** that need coding tools. The bridge and SQLite stay on the Linux host. This local worker mode adds no service, scheduler, external submissions or automatic Git writes by the bridge. GitHub dispatch uses separate foreground commands. Keep using `worker run` for the original local, tools-disabled mode; use a **separate queue** for Docker.
 
 ### Installation and configuration
 
@@ -105,7 +105,7 @@ export PI_BRIDGE_DOCKER_SSH_KEY="$HOME/.ssh/id_ed25519"
 export PI_BRIDGE_DOCKER_KNOWN_HOSTS="$HOME/.ssh/known_hosts"
 
 q="$HOME/pi-bridge-docker-queue"
-bridge() { java --enable-native-access=ALL-UNNAMED -jar target/pi-bridge-0.0.5-SNAPSHOT.jar "$@"; }
+bridge() { java --enable-native-access=ALL-UNNAMED -jar target/pi-bridge-0.0.6-SNAPSHOT.jar "$@"; }
 printf '%s\n' 'Explain what is in the current working directory.' | bridge submit "$q" supervised-example
 bridge worker docker "$q" pi-bridge-worker:local 60
 ```
@@ -123,7 +123,7 @@ Each container uses a private PID namespace, init, a read-only image, no extra c
 
 ### Test on a disposable Docker daemon
 
-After `mvn -B -ntp clean verify`, run `bash tests/docker-worker.sh` (or pass `target/pi-bridge` after the native build) (requires Docker access, `jq`, `python3`, and `ssh-keygen`). The suite builds the actual worker, probes real Pi RPC startup without a model call, and uses generated SSH keys, a synthetic refresh through Pi's auth storage, and a local test SSH server. It exercises mount and network boundaries, denied repo/key/host cases, cache/workspace lifetimes, resource flags, cancellation, deadline and hard-kill recovery. The same suite runs supervised GitHub dispatch with real Docker containers and a local fixture Git remote: it checks exact digest and base, isolation, offline Maven seed integrity, bounded local verifier diagnostics and timeout, blocked paths, cancellation, branch collisions, and read-only reconciliation after uncertain writes. Neither suite uses real provider/GitHub credentials or publishes images.
+After `mvn -B -ntp clean verify`, run `bash tests/docker-worker.sh` (or pass `target/pi-bridge` after the native build) (requires Docker access, `jq`, `python3`, and `ssh-keygen`). The suite builds the actual worker, probes real Pi RPC startup without a model call, and uses generated SSH keys, a synthetic refresh through Pi's auth storage, and a local test SSH server. It exercises mount and network boundaries, denied repo/key/host cases, cache/workspace lifetimes, resource flags, cancellation, deadline and hard-kill recovery. The same suite runs supervised and automatic GitHub dispatch with real Docker containers and a local fixture Git remote: it checks exact digest and base, isolation, offline Maven seed integrity, bounded local verifier diagnostics and timeout, blocked paths, cancellation, branch collisions, and read-only reconciliation after uncertain writes. The automatic cases also cover opt-in, restart/deduplication and revocation. Neither suite uses real provider/GitHub credentials or publishes images.
 
 ## Protocol and limits
 

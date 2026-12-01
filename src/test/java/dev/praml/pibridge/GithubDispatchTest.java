@@ -19,8 +19,17 @@ final class GithubDispatchTest {
 
     @Test
     void supervisedDispatchWithSyntheticDockerControlPlane() throws Exception {
+        dispatchFixture("--synthetic-docker", 330);
+    }
+
+    @Test
+    void automaticDispatchWithSyntheticDockerControlPlane() throws Exception {
+        dispatchFixture("--synthetic-docker-auto", 150);
+    }
+
+    private void dispatchFixture(String mode, int seconds) throws Exception {
         var java = Path.of(System.getProperty("java.home"), "bin", "java");
-        var args = new ArrayList<>(List.of("/usr/bin/python3", "-B", "tests/github-dispatch.py", "--synthetic-docker", java.toString()));
+        var args = new ArrayList<>(List.of("/usr/bin/python3", "-B", "tests/github-dispatch.py", mode, java.toString()));
         ManagementFactory
                 .getRuntimeMXBean()
                 .getInputArguments()
@@ -32,7 +41,7 @@ final class GithubDispatchTest {
         var log = temp.resolve("dispatch.log");
         var run = new ProcessBuilder(args).redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
-            assertTrue(run.waitFor(330, TimeUnit.SECONDS), "synthetic dispatch timed out");
+            assertTrue(run.waitFor(seconds, TimeUnit.SECONDS), () -> "synthetic dispatch timed out: " + read(log));
             assertEquals(0, run.exitValue(), () -> read(log));
         } finally {
             if (run.isAlive()) {
@@ -53,7 +62,7 @@ final class GithubDispatchTest {
     public static void main(String[] args) {
         String docker = Objects.requireNonNull(System.getenv("PI_BRIDGE_TEST_DOCKER"));
         if (args[0].equals("github")) {
-            System.exit(GithubCli.run(args, System.getenv(), System.out, System.err, Path.of(docker)));
+            System.exit(PiBridge.withShutdown(args, () -> GithubCli.run(args, System.getenv(), System.out, System.err, Path.of(docker))));
         }
         System.exit(PiBridge.run(args, System.getenv(), System.in, System.out, System.err));
     }

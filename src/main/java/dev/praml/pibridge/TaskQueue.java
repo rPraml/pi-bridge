@@ -34,7 +34,7 @@ final class TaskQueue {
     static final int VERIFICATION_OUTPUT_LIMIT = 64 * 1024;
     static final int EXECUTION_PATCH_LIMIT = 1024 * 1024;
     static final int EXECUTION_DIAGNOSTICS_LIMIT = 16 * 1024;
-    private static final int SCHEMA_VERSION = 7;
+    private static final int SCHEMA_VERSION = 8;
     // Older schemas constrain the coarse execution state. The quota phase extends only INTERRUPTED.
     private static final String COLUMNS = "id, retry_of, coalesce(quota_phase, state) AS state, created_at, updated_at";
 
@@ -286,7 +286,10 @@ final class TaskQueue {
                                 (github = 1 AND state = 'INTERRUPTED' AND quota_phase IN ('WAITING_QUOTA','PAUSED_RECOVERY')))
                             """);
                     QuotaState.migrate(sql);
-                    sql.executeUpdate("PRAGMA user_version = 7");
+                }
+                if (version < 8) {
+                    GithubStore.migrateAutomatic(sql);
+                    sql.executeUpdate("PRAGMA user_version = 8");
                 }
             }
             return null;
@@ -451,6 +454,10 @@ final class TaskQueue {
 
     // Called only inside the same write transaction that consumes the reviewed GitHub revisions.
     static Claim claimGithub(Connection connection, String worker, String prompt) throws SQLException, Refusal {
+        return claimGithub(connection, worker, prompt, false);
+    }
+
+    static Claim claimGithub(Connection connection, String worker, String prompt, boolean automatic) throws SQLException, Refusal {
         try (var count = connection.createStatement(); var rows = count.executeQuery("SELECT count(*) FROM tasks")) {
             rows.next();
             if (rows.getInt(1) >= TASK_LIMIT) {
@@ -465,7 +472,7 @@ final class TaskQueue {
                 """, id.toString(), "github:" + id, prompt, worker, now, now)) {
             insert.executeUpdate();
         }
-        audit(connection, id, null, State.RUNNING, "GITHUB_SUPERVISED_CLAIM", now);
+        audit(connection, id, null, State.RUNNING, automatic ? "GITHUB_AUTOMATIC_CLAIM" : "GITHUB_SUPERVISED_CLAIM", now);
         return new Claim(id, worker, prompt);
     }
 

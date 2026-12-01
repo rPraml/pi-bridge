@@ -138,11 +138,17 @@ class GithubIntakeTest {
             var restartedQueue = new TaskQueue(new QueueDatabase(dir.resolve("queue")));
             store = new GithubStore(restartedQueue);
             intake = new GithubIntake(config, api, store, clock);
+            var cutoff = origin.plusSeconds(8);
             clock.advance(30);
             assertNull(store.ready(1, 7, clock.instant()));
+            assertTrue(store.readyThreads(1, clock.instant(), cutoff).isEmpty());
             clock.advance(1);
             var batch = Objects.requireNonNull(intake.refresh(repo, 7));
             assertEquals(List.of("first", "second"), batch.revisions().stream().map(GithubStore.Revision::text).toList());
+            assertEquals(List.of(7), store.readyThreads(1, clock.instant(), cutoff));
+            var automatic = Objects.requireNonNull(store.ready(1, 7, clock.instant(), cutoff));
+            assertEquals(List.of("second"), automatic.revisions().stream().map(GithubStore.Revision::text).toList());
+            assertFalse(automatic.digest().equals(batch.digest()));
             assertNull(GithubCli.claim(config, api, clock, "acme/demo", 7, "0".repeat(64), restartedQueue, "owner"));
             assertEquals(List.of(), restartedQueue.list(null));
 

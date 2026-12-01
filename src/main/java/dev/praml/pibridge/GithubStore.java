@@ -130,6 +130,45 @@ final class GithubStore {
                 """);
     }
 
+    static void migrateAutomatic(Statement sql) throws SQLException {
+        sql.executeUpdate("""
+                CREATE TABLE github_automatic (
+                    repo INTEGER PRIMARY KEY REFERENCES github_repository(repo),
+                    scope TEXT NOT NULL, since TEXT NOT NULL
+                ) STRICT
+                """);
+    }
+
+    @Nullable Instant automaticSince(long repo, String scope) throws SQLException, TaskQueue.Refusal {
+        return queue.transaction(false, connection -> {
+            String select = "SELECT since FROM github_automatic WHERE repo = ? AND scope = ?";
+            try (var query = sql(connection, select, number(repo), scope); var rows = query.executeQuery()) {
+                return rows.next() ? Instant.parse(rows.getString(1)) : null;
+            }
+        });
+    }
+
+    void activateAutomatic(long repo, String scope, Instant since) throws SQLException, TaskQueue.Refusal {
+        queue.transaction(true, connection -> {
+            try (var insert = sql(connection, """
+                    INSERT INTO github_automatic VALUES (?, ?, ?)
+                    ON CONFLICT (repo) DO UPDATE SET scope = excluded.scope, since = excluded.since
+                    """, number(repo), scope, since.toString())) {
+                insert.executeUpdate();
+            }
+            return null;
+        });
+    }
+
+    void revokeAutomatic(String scope) throws SQLException, TaskQueue.Refusal {
+        queue.transaction(true, connection -> {
+            try (var delete = sql(connection, "DELETE FROM github_automatic WHERE scope = ?", scope)) {
+                delete.executeUpdate();
+            }
+            return null;
+        });
+    }
+
     void bind(Map<String, Long> bindings) throws SQLException, TaskQueue.Refusal {
         queue.transaction(true, connection -> {
             for (var entry : bindings.entrySet()) {
@@ -268,11 +307,33 @@ final class GithubStore {
         }
     }
 
-    @Nullable Batch ready(long repo, int thread, Instant now) throws SQLException, TaskQueue.Refusal {
-        return queue.transaction(false, connection -> ready(connection, repo, thread, now));
+    List<Integer> readyThreads(long repo, Instant now, Instant since) throws SQLException, TaskQueue.Refusal {
+        return queue.transaction(false, connection -> {
+            var threads = new java.util.TreeSet<Integer>();
+            try (var query = sql(connection, """
+                    SELECT r.number, r.approved, t.due FROM github_revision r
+                    JOIN github_thread t USING (repo, number) WHERE r.repo = ? AND r.pending = 1
+                    """, number(repo)); var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    if (Instant.parse(rows.getString("approved")).isAfter(since) && !now.isBefore(Instant.parse(rows.getString("due")))) {
+                        threads.add(rows.getInt("number"));
+                    }
+                }
+            }
+            return List.copyOf(threads);
+        });
     }
 
-    private static @Nullable Batch ready(Connection connection, long repo, int thread, Instant now) throws SQLException {
+    @Nullable Batch ready(long repo, int thread, Instant now) throws SQLException, TaskQueue.Refusal {
+        return ready(repo, thread, now, null);
+    }
+
+    @Nullable Batch ready(long repo, int thread, Instant now, @Nullable Instant since) throws SQLException, TaskQueue.Refusal {
+        return queue.transaction(false, connection -> ready(connection, repo, thread, now, since));
+    }
+
+    private static @Nullable Batch ready(Connection connection, long repo, int thread, Instant now, @Nullable Instant since)
+            throws SQLException {
         String due = "SELECT due FROM github_thread WHERE repo = ? AND number = ?";
         String repoId = number(repo);
         String threadId = number(thread);
@@ -285,7 +346,9 @@ final class GithubStore {
         try (var stmt = sql(connection, pending, repoId, threadId); var rows = stmt.executeQuery()) {
             var revisions = new ArrayList<Revision>();
             while (rows.next()) {
-                revisions.add(revision(rows));
+                if (since == null || Instant.parse(rows.getString("approved")).isAfter(since)) {
+                    revisions.add(revision(rows));
+                }
             }
             return revisions.isEmpty() ? null : Batch.of(repo, thread, revisions);
         }
@@ -299,15 +362,25 @@ final class GithubStore {
             String worker,
             Instant now,
             QuotaState.@Nullable Plan quota) throws SQLException, TaskQueue.Refusal {
+        return handoff(reviewed, worker, now, quota, null);
+    }
+
+    TaskQueue.@Nullable Claim handoffAutomatic(Batch batch, String owner, Instant now, Instant since)
+            throws SQLException, TaskQueue.Refusal {
+        return handoff(batch, owner, now, null, since);
+    }
+
+    private TaskQueue.@Nullable Claim handoff(Batch reviewed, String worker, Instant now, QuotaState.@Nullable Plan quota,
+            @Nullable Instant since) throws SQLException, TaskQueue.Refusal {
         return queue.transaction(true, connection -> {
-            var current = ready(connection, reviewed.repository, reviewed.thread, now);
+            var current = ready(connection, reviewed.repository, reviewed.thread, now, since);
             if (!reviewed.equals(current) || Thread.currentThread().isInterrupted()) {
                 return null;
             }
             if (quota != null && !QuotaState.available(connection, quota.group(), now.toEpochMilli())) {
                 return null;
             }
-            var claim = TaskQueue.claimGithub(connection, worker, reviewed.prompt);
+            var claim = TaskQueue.claimGithub(connection, worker, reviewed.prompt, since != null);
             if (quota != null) {
                 QuotaState.start(connection, claim.id(), quota);
             }

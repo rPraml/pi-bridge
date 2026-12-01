@@ -138,11 +138,16 @@ final class GithubIntake {
 
     GithubStore.@Nullable Batch refresh(Repository repo,
             int thread) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
-        return api.within(SCAN_LIMIT, () -> refreshThread(repo, thread));
+        return refresh(repo, thread, null);
+    }
+
+    GithubStore.@Nullable Batch refresh(Repository repo, int thread, @Nullable Instant since)
+            throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
+        return api.within(SCAN_LIMIT, () -> refreshThread(repo, thread, since));
     }
 
     private GithubStore.@Nullable Batch refreshThread(Repository repo,
-            int thread) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
+            int thread, @Nullable Instant since) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
         var baseline = store.baseline(repo.id);
         if (baseline == null) {
             return null;
@@ -154,7 +159,7 @@ final class GithubIntake {
         api.checkBudget();
         var now = clock.instant();
         store.observe(repo.id, thread, scan.approvals, now, repo.policy.debounce());
-        var batch = store.ready(repo.id, thread, now);
+        var batch = store.ready(repo.id, thread, now, since);
         api.checkBudget();
         if (batch != null && batch.prompt().getBytes(java.nio.charset.StandardCharsets.UTF_8).length > PiBridge.PROMPT_LIMIT) {
             throw new IOException("GitHub batch exceeds the prompt limit");

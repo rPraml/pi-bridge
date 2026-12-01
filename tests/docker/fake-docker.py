@@ -133,10 +133,14 @@ match args[0]:
             assert list(binds) == ["/dispatch-source"] and value("--network", create) == "none"
             commit, script, check = create[create.index("--bridge-test") + 1:]
             assert script == "./verify.sh" and git("show", f"{commit}:result.txt", cwd=source) == b"changed\n"
-            (root / f"{cid}.started").touch()
-            if check == "block":
+            marker = root / f"{cid}.started"
+            marker.touch()
+            paths = git("ls-tree", "--name-only", commit, cwd=source).splitlines()
+            if check == "block" or b"auto-block" in paths:
                 print("SYNTHETIC_VERIFIER_WAITING", flush=True)
-                time.sleep(60)
+                end = time.monotonic() + 60
+                while marker.exists() and time.monotonic() < end:
+                    time.sleep(.1)
             if check == "fail":
                 print("SYNTHETIC_TRUNCATED_PREFIX" + "x" * 100000 + "SYNTHETIC_VERIFIER_STDOUT", flush=True)
                 print("SYNTHETIC_VERIFIER_STDERR\x1b", file=sys.stderr, flush=True)
@@ -152,6 +156,8 @@ match args[0]:
         assert request["type"] == "prompt"
         approved = json.loads("{" + request["message"].split("\n{", 1)[1])["approvedComments"]
         text = approved[0]["text"]
+        if text.startswith("automatic "):
+            assert len(approved) == 1 and value("--model", create) == "openai-codex/gpt-6.2-sol"
 
         def emit(event):
             print(json.dumps(event), flush=True)
@@ -209,6 +215,8 @@ match args[0]:
             else:
                 (work / "result.txt").write_text("changed\n")
                 (work / "binary.dat").write_bytes(bytes([0, 1, 200, 255]))
+                if text == "automatic blocked":
+                    (work / "auto-block").touch()
             git("add", "-A", cwd=work)
             Path(binds["/dispatch.patch"]).write_bytes(git("diff", "--cached", "--binary", "--full-index", commit, cwd=work))
     case _:
