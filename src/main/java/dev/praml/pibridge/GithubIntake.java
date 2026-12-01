@@ -141,13 +141,15 @@ final class GithubIntake {
         return refresh(repo, thread, null);
     }
 
-    GithubStore.@Nullable Batch refresh(Repository repo, int thread, @Nullable Instant since)
-            throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
+    GithubStore.@Nullable Batch refresh(Repository repo,
+            int thread,
+            @Nullable Instant since) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
         return api.within(SCAN_LIMIT, () -> refreshThread(repo, thread, since));
     }
 
     private GithubStore.@Nullable Batch refreshThread(Repository repo,
-            int thread, @Nullable Instant since) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
+            int thread,
+            @Nullable Instant since) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
         var baseline = store.baseline(repo.id);
         if (baseline == null) {
             return null;

@@ -171,8 +171,8 @@ match args[0]:
                 print("SYNTHETIC_RPC_PRIVATE" + "x" * 8192, file=sys.stderr, flush=True)
             emit({"messages": [{"role": "toolResult", "content": [{"type": "text", "text": delta}]}] * 6,
                   "type": "agent_end", "willRetry": False})
-        exhausted = text == "budgeted requests"
-        quota = text == "provider quota with no stats"
+        exhausted = text in ("budgeted requests", "automatic budgeted requests")
+        quota = text in ("provider quota with no stats", "automatic provider quota")
         samples = 2 if exhausted else 0 if quota or text == "unmetered success" else 1
         requests = 3 if exhausted else 0 if text == "unmetered success" else 1
         Path(binds["/dispatch-budget"]).write_text(json.dumps({
@@ -180,7 +180,8 @@ match args[0]:
             "completed": requests, "usageSamples": samples, "costSamples": samples, "compactions": 0, "repairs": 0,
             "input": 120 if samples else 0, "output": 30 if samples else 0,
             "cacheRead": 10 if samples else 0, "cacheWrite": 0, "cost": 0.001 if samples else 0,
-            "providerFailure": "QUOTA_EXHAUSTED" if quota else None,
+            **({"providerFailure": "QUOTA_EXHAUSTED", "providerStatus": 429, "providerCode": "usage_limit_reached",
+                "providerAttemptKind": "PRIMARY", "quotaRejections": 1} if quota else {"providerFailure": None}),
             "stop": {"reason": "REQUESTS", "observed": 3, "limit": 3} if exhausted else None,
             "warnings": [],
         }))

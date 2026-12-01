@@ -332,8 +332,11 @@ final class GithubStore {
         return queue.transaction(false, connection -> ready(connection, repo, thread, now, since));
     }
 
-    private static @Nullable Batch ready(Connection connection, long repo, int thread, Instant now, @Nullable Instant since)
-            throws SQLException {
+    private static @Nullable Batch ready(Connection connection,
+            long repo,
+            int thread,
+            Instant now,
+            @Nullable Instant since) throws SQLException {
         String due = "SELECT due FROM github_thread WHERE repo = ? AND number = ?";
         String repoId = number(repo);
         String threadId = number(thread);
@@ -362,22 +365,30 @@ final class GithubStore {
             String worker,
             Instant now,
             QuotaState.@Nullable Plan quota) throws SQLException, TaskQueue.Refusal {
-        return handoff(reviewed, worker, now, quota, null);
+        return handoff(reviewed, worker, now, quota == null ? null : quota.group(), quota, null);
     }
 
-    TaskQueue.@Nullable Claim handoffAutomatic(Batch batch, String owner, Instant now, Instant since)
-            throws SQLException, TaskQueue.Refusal {
-        return handoff(batch, owner, now, null, since);
+    TaskQueue.@Nullable Claim handoffAutomatic(Batch batch,
+            String owner,
+            Instant now,
+            Instant since,
+            String quotaGroup) throws SQLException, TaskQueue.Refusal {
+        // New work shares the account gate; only supervised dispatch creates a resumable checkpoint plan.
+        return handoff(batch, owner, now, quotaGroup, null, since);
     }
 
-    private TaskQueue.@Nullable Claim handoff(Batch reviewed, String worker, Instant now, QuotaState.@Nullable Plan quota,
+    private TaskQueue.@Nullable Claim handoff(Batch reviewed,
+            String worker,
+            Instant now,
+            @Nullable String quotaGroup,
+            QuotaState.@Nullable Plan quota,
             @Nullable Instant since) throws SQLException, TaskQueue.Refusal {
         return queue.transaction(true, connection -> {
             var current = ready(connection, reviewed.repository, reviewed.thread, now, since);
             if (!reviewed.equals(current) || Thread.currentThread().isInterrupted()) {
                 return null;
             }
-            if (quota != null && !QuotaState.available(connection, quota.group(), now.toEpochMilli())) {
+            if (quotaGroup != null && !QuotaState.available(connection, quotaGroup, now.toEpochMilli())) {
                 return null;
             }
             var claim = TaskQueue.claimGithub(connection, worker, reviewed.prompt, since != null);

@@ -58,8 +58,19 @@ final class GithubCli {
                 var docker = DockerWorker.githubAutomatic(settings, env, dockerCli);
                 var api = GithubApi.configure(env, clock);
                 var git = new GithubGit(api, env.getOrDefault("PI_BRIDGE_GIT", "/usr/bin/git"));
+                String group = env.get("PI_BRIDGE_QUOTA_GROUP");
+                String registryValue = env.get("PI_BRIDGE_QUOTA_REGISTRY");
+                if (group == null || !group.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}") || registryValue == null) {
+                    throw new GithubDispatchLoop.Disabled("automatic dispatch requires a quota group and registry (see GITHUB.md)");
+                }
+                Path registry;
+                try {
+                    registry = QuotaRegistry.directory(registryValue);
+                } catch (IOException | SecurityException e) {
+                    throw new GithubDispatchLoop.Disabled("automatic dispatch requires a canonical private quota registry (see GITHUB.md)");
+                }
                 var database = new QueueDatabase(Path.of(args[3]));
-                new GithubDispatchLoop(file, snapshot, api, git, docker, clock, out, err).run(database);
+                new GithubDispatchLoop(file, snapshot, api, git, docker, registry, group, clock, out, err).run(database);
                 return 0;
             }
             var config = GithubConfig.load(file);
@@ -305,7 +316,7 @@ final class GithubCli {
         }
     }
 
-    private static String queueRegistration(QueueDatabase database, DockerWorker docker) {
+    static String queueRegistration(QueueDatabase database, DockerWorker docker) {
         return GithubStore.hash(docker.scope() + "\n" + database.directory());
     }
 

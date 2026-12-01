@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
@@ -82,11 +83,14 @@ class GithubConfigTest {
                   model: openai-codex/test-model
                   verification-argv: [/usr/bin/env, -u, PI_CODING_AGENT_DIR, mvn, -o, verify]
                 """;
-        Path file = Files.writeString(temp.resolve("trusted.yaml"), VALID + optIn + profile);
+        var permissions = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
+        Path file = Files.createFile(temp.resolve("trusted.yaml"), permissions);
+        Files.writeString(file, VALID + optIn + profile);
         var snapshot = GithubDispatchLoop.enabled(file);
         assertEquals(base, Objects.requireNonNull(snapshot.config().sections().get(SECTION)).automaticBases().get("org/repo"));
-        assertEquals(List.of("/usr/bin/env", "-u", "PI_CODING_AGENT_DIR", "mvn", "-o", "verify"),
-                Objects.requireNonNull(snapshot.config().dispatch()).verification());
+        assertEquals(List.of("/usr/bin/env", "-u", "PI_CODING_AGENT_DIR", "mvn", "-o", "verify"), Objects
+                .requireNonNull(snapshot.config().dispatch())
+                .verification());
         assertInvalid(VALID + optIn.replace("Org/Repo", "Org/Unlisted") + profile);
         assertInvalid(VALID + optIn.replace(base, "invalid-base") + profile);
         assertInvalid(VALID + optIn + profile.replace("owner-approved", "true"));

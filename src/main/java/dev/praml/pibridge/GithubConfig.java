@@ -88,9 +88,9 @@ record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections, bo
             boolean root = Integer.valueOf(0).equals(uid);
             boolean leaf = entry.equals(file);
             boolean writable = (mode & 0022) != 0;
-            if (!(root || self.equals(uid)) || (mode & 0170000) != (leaf ? 0100000 : 0040000)
-                    || (leaf && !Integer.valueOf(1).equals(attributes.get("nlink")))
-                    || (writable && (leaf || !root || (mode & 01000) == 0))) {
+            if (!(root || self.equals(uid)) || (mode & 0170000) != (leaf ? 0100000 : 0040000) || (leaf && !Integer
+                    .valueOf(1)
+                    .equals(attributes.get("nlink"))) || (writable && (leaf || !root || (mode & 01000) == 0))) {
                 throw invalid("automatic dispatch configuration and its parents must be administrator-controlled (see GITHUB.md)");
             }
         }
@@ -123,8 +123,9 @@ record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections, bo
         var sections = new LinkedHashMap<String, Section>();
         var seenRepositories = new HashSet<String>();
         mapping(top.get("github"), "github").forEach((name, node) -> sections.put(name, section(node, seenRepositories)));
-        String acceptance = top.containsKey("automatic-dispatch-risk-acceptance")
-                ? scalar(top.get("automatic-dispatch-risk-acceptance"), "automatic-dispatch-risk-acceptance", Tag.STR) : "disabled";
+        String riskKey = "automatic-dispatch-risk-acceptance";
+        var risk = top.get(riskKey);
+        String acceptance = risk == null ? "disabled" : scalar(risk, riskKey, Tag.STR);
         if (!Set.of("disabled", "owner-approved").contains(acceptance)) {
             throw invalid("automatic-dispatch-risk-acceptance must be disabled or owner-approved");
         }
@@ -139,11 +140,12 @@ record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections, bo
             throw invalid("verification-argv must be a list of strings");
         }
         var argv = sequence.getValue().stream().map(arg -> scalar(arg, "verification-argv", Tag.STR)).toList();
-        String seconds = settings.containsKey("timeout-seconds")
-                ? scalar(settings.get("timeout-seconds"), "timeout-seconds", Tag.INT) : null;
+        var timeout = settings.get("timeout-seconds");
+        String seconds = timeout == null ? null : scalar(timeout, "timeout-seconds", Tag.INT);
         DockerWorker.githubTimeout(seconds);
-        return new Dispatch(scalar(settings.get("image"), "image", Tag.STR), scalar(settings.get("model"), "model", Tag.STR),
-                GithubDispatch.testArguments(PiRpc.JSON.writeValueAsString(argv)), seconds);
+        String image = scalar(settings.get("image"), "image", Tag.STR);
+        String model = scalar(settings.get("model"), "model", Tag.STR);
+        return new Dispatch(image, model, GithubDispatch.testArguments(PiRpc.JSON.writeValueAsString(argv)), seconds);
     }
 
     private static Section section(Node node, Set<String> seenRepositories) {
@@ -174,8 +176,9 @@ record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections, bo
             mapping(fields.get("automatic-dispatch"), "repository automatic-dispatch").forEach((key, value) -> {
                 String slug = key.toLowerCase(Locale.ROOT);
                 String sha = scalar(value, "reviewed base commit", Tag.STR);
-                if (!StandardCharsets.US_ASCII.newEncoder().canEncode(key) || !repositories.contains(slug)
-                        || !GithubGit.SHA.matcher(sha).matches() || bases.putIfAbsent(slug, sha) != null) {
+                if (!StandardCharsets.US_ASCII.newEncoder().canEncode(key) || !repositories.contains(slug) || !GithubGit.SHA
+                        .matcher(sha)
+                        .matches() || bases.putIfAbsent(slug, sha) != null) {
                     throw invalid("automatic-dispatch requires unique in-section repositories with full reviewed base SHAs");
                 }
             });

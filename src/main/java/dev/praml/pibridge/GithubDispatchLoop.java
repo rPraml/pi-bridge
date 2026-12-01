@@ -14,7 +14,9 @@ import java.util.Map;
 import java.util.Objects;
 import org.jspecify.annotations.Nullable;
 
-/** Default-off, single-slot scheduling for new approvals. All execution uses the supervised pipeline. */
+/**
+ * Default-off, single-slot scheduling for new approvals. All execution uses the supervised pipeline.
+ */
 final class GithubDispatchLoop {
     static final class Disabled extends IOException {
         @java.io.Serial
@@ -32,23 +34,36 @@ final class GithubDispatchLoop {
     private final GithubApi api;
     private final GithubGit git;
     private final DockerWorker docker;
+    private final Path quotaRegistry;
+    private final String quotaGroup;
     private final Clock clock;
     private final PrintStream out;
     private final PrintStream err;
     private final Map<String, Instant> due = new HashMap<>();
     private final Map<String, String> bases = new HashMap<>();
     private @Nullable String dockerScope;
+    private @Nullable String queueRegistration;
     private @Nullable Disabled disabled;
     private @Nullable GithubDispatch selected;
 
-    GithubDispatchLoop(Path file, GithubConfig.Snapshot snapshot, GithubApi api, GithubGit git, DockerWorker docker,
-            Clock clock, PrintStream out, PrintStream err) {
+    GithubDispatchLoop(Path file,
+            GithubConfig.Snapshot snapshot,
+            GithubApi api,
+            GithubGit git,
+            DockerWorker docker,
+            Path quotaRegistry,
+            String quotaGroup,
+            Clock clock,
+            PrintStream out,
+            PrintStream err) {
         this.file = file;
         this.snapshot = snapshot;
         this.settings = Objects.requireNonNull(snapshot.config().dispatch());
         this.api = api;
         this.git = git;
         this.docker = docker;
+        this.quotaRegistry = quotaRegistry;
+        this.quotaGroup = quotaGroup;
         this.clock = clock;
         this.out = out;
         this.err = err;
@@ -74,14 +89,23 @@ final class GithubDispatchLoop {
     }
 
     void run(QueueDatabase database) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
-        new LocalWorker(docker, err).runGithub(database, this::next,
-                (queue, claim) -> Objects.requireNonNull(selected).execute(queue, claim), this::settled);
+        new LocalWorker(docker, err).runGithub(database, (queue, owner) -> next(database, queue, owner), (queue, claim) -> Objects
+                .requireNonNull(selected)
+                .execute(queue, claim), this::settled);
     }
 
-    private TaskQueue.Claim next(TaskQueue queue, String owner)
-            throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+    private TaskQueue.Claim next(QueueDatabase database,
+            TaskQueue queue,
+            String owner) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
         if (dockerScope == null) {
             dockerScope = docker.automaticFingerprint();
+            String registration = GithubCli.queueRegistration(database, docker);
+            try {
+                QuotaRegistry.bind(quotaRegistry, quotaGroup, registration, true);
+            } catch (IOException | SecurityException e) {
+                throw new Disabled("cannot register the automatic quota group; use the existing account queue and private registry");
+            }
+            queueRegistration = registration;
         }
         var store = new GithubStore(queue);
         String scope = scope();
@@ -119,16 +143,24 @@ final class GithubDispatchLoop {
         }
     }
 
-    private TaskQueue.@Nullable Claim scan(TaskQueue queue, GithubStore store, GithubIntake intake, String scope, String owner,
+    private TaskQueue.@Nullable Claim scan(TaskQueue queue,
+            GithubStore store,
+            GithubIntake intake,
+            String scope,
+            String owner,
             Instant now) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
         List<GithubIntake.Repository> repositories;
         var catalogLock = queue.lockGithub();
         try (catalogLock) {
             repositories = intake.resolve();
         }
-        var ordered = repositories.stream().filter(repo -> due.containsKey(repo.configured()))
-                .sorted(Comparator.comparing((GithubIntake.Repository repo) -> due.get(repo.configured()))
-                        .thenComparing(GithubIntake.Repository::configured)).toList();
+        var ordered = repositories
+                .stream()
+                .filter(repo -> due.containsKey(repo.configured()))
+                .sorted(Comparator
+                        .comparing((GithubIntake.Repository repo) -> due.get(repo.configured()))
+                        .thenComparing(GithubIntake.Repository::configured))
+                .toList();
         for (var repo : ordered) {
             if (Objects.requireNonNull(due.get(repo.configured())).isAfter(now)) {
                 break;
@@ -149,21 +181,29 @@ final class GithubDispatchLoop {
                     continue;
                 }
                 var ready = store.readyThreads(repo.id(), clock.instant(), since);
-                if (!ready.isEmpty()) {
+                if (!ready.isEmpty() && queue.transaction(false, c -> QuotaState.available(c, quotaGroup, clock.millis()))) {
                     var claim = claim(queue, store, intake, repo, ready.getFirst(), since, owner);
                     if (claim != null) {
                         return claim;
                     }
                 }
+            } catch (GithubDispatch.ScopeChanged e) {
+                // A stale pin in one repository must not hold up the others or consume its own approvals.
+                err.println("pi-bridge: " + repo.configured() + ": " + e.getMessage() + "; review the local base pin and repository");
+                due.put(repo.configured(), GithubCli.retryAt(clock, e));
             }
         }
         return null;
     }
 
     // Called with both locks. The digest covers exactly the new batch, not older manual-only approvals.
-    private TaskQueue.@Nullable Claim claim(TaskQueue queue, GithubStore store, GithubIntake intake,
-            GithubIntake.Repository repo, int thread, Instant since, String owner)
-            throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+    private TaskQueue.@Nullable Claim claim(TaskQueue queue,
+            GithubStore store,
+            GithubIntake intake,
+            GithubIntake.Repository repo,
+            int thread,
+            Instant since,
+            String owner) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
         var batch = store.ready(repo.id(), thread, clock.instant(), since);
         if (batch == null) {
             return null;
@@ -172,13 +212,14 @@ final class GithubDispatchLoop {
         if (!batch.equals(fresh)) {
             return null;
         }
-        var dispatch = new GithubDispatch(api, git, docker, Objects.requireNonNull(bases.get(repo.configured())),
-                settings.verification(), err);
+        String base = Objects.requireNonNull(bases.get(repo.configured()));
+        var dispatch = new GithubDispatch(api, git, docker, base, settings.verification(), err);
         dispatch.scope(repo, thread, store);
         verifyLocal();
-        var claim = store.handoffAutomatic(batch, owner, clock.instant(), since);
+        var claim = store.handoffAutomatic(batch, owner, clock.instant(), since, quotaGroup);
         if (claim != null) {
-            dispatch.automatic(task -> GithubCli.revalidate(queue, intake, repo, thread, task, batch.digest()), this::verifyLocal);
+            GithubDispatch.Authority approval = task -> GithubCli.revalidate(queue, intake, repo, thread, task, batch.digest());
+            dispatch.automatic(approval, this::verifyLocal, quotaGroup, clock);
             selected = dispatch;
         }
         return claim;
@@ -196,8 +237,15 @@ final class GithubDispatchLoop {
                 throw new Disabled("automatic Docker or staged credential scope changed; review and restart the loop");
             }
         } catch (IOException | SecurityException e) {
-            var reason = e instanceof Disabled stopped ? stopped
-                    : new Disabled("automatic Docker or staged credentials no longer verifiable; review and restart the loop");
+            String message = "automatic Docker or staged credentials no longer verifiable; review and restart the loop";
+            var reason = e instanceof Disabled stopped ? stopped : new Disabled(message);
+            disabled = reason;
+            throw reason;
+        }
+        try {
+            QuotaRegistry.bind(quotaRegistry, quotaGroup, Objects.requireNonNull(queueRegistration), false);
+        } catch (IOException | SecurityException e) {
+            var reason = new Disabled("automatic quota group registration changed; review and restart the loop");
             disabled = reason;
             throw reason;
         }
@@ -206,8 +254,10 @@ final class GithubDispatchLoop {
     private void settled(TaskQueue queue, TaskQueue.Task task) throws IOException, SQLException, TaskQueue.Refusal {
         var status = queue.status(task.id());
         boolean success = task.state() == TaskQueue.State.SUCCEEDED;
-        out.println(success ? status.result()
-                : PiRpc.JSON.createObjectNode().put("task", task.id().toString()).put("state", task.state().name()));
+        out.println(success ? status.result() : PiRpc.JSON
+                .createObjectNode()
+                .put("task", task.id().toString())
+                .put("state", task.state().name()));
         selected = null;
         if (!success && queue.publication(task.id()) != null) {
             err.println("pi-bridge: publication may be incomplete; use github reconcile for task " + task.id() + " before restarting");
@@ -220,6 +270,6 @@ final class GithubDispatchLoop {
     }
 
     private String scope() {
-        return GithubStore.hash(snapshot.fingerprint() + "\n" + dockerScope);
+        return GithubStore.hash(snapshot.fingerprint() + "\n" + dockerScope + "\n" + quotaRegistry + "\n" + quotaGroup);
     }
 }

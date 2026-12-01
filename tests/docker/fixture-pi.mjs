@@ -244,8 +244,8 @@ for await (const line of createInterface({ input: process.stdin })) {
         const budget = globalThis.piBridgeBudget;
         assert(budget);
         budget.clock = () => budget.started + 1;
-        const quota = approved[0].text === "provider quota with no stats";
-        if (quota || approved[0].text === "budgeted requests") {
+        const quota = ["provider quota with no stats", "automatic provider quota"].includes(approved[0].text);
+        if (quota || ["budgeted requests", "automatic budgeted requests"].includes(approved[0].text)) {
             await exerciseTransport(budget, quota);
             stopReason = "error";
             ignoreStats = quota;

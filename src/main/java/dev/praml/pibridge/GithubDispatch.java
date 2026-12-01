@@ -52,6 +52,7 @@ final class GithubDispatch {
     private @Nullable Authority authority;
     private @Nullable Authority automaticAuthority;
     private @Nullable LocalScope localScope;
+    private @Nullable String automaticQuotaGroup;
     private java.time.Clock clock = java.time.Clock.systemUTC();
 
     void resumable(Authority authority, java.time.Clock clock) {
@@ -59,9 +60,11 @@ final class GithubDispatch {
         this.clock = clock;
     }
 
-    void automatic(Authority approved, LocalScope unchanged) {
+    void automatic(Authority approved, LocalScope unchanged, String quotaGroup, java.time.Clock clock) {
         this.automaticAuthority = approved;
         this.localScope = unchanged;
+        this.automaticQuotaGroup = quotaGroup;
+        this.clock = clock;
     }
 
     private void verifyAutomatic(UUID task) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
@@ -224,7 +227,14 @@ final class GithubDispatch {
                 String message = resume != null && resume.priorBudget() != null ? CONTINUATION : CODE_PROMPT + claim.prompt();
                 result = docker.run(claim, message, checkout);
             } catch (RpcFailure failure) {
-                if (failure.kind == CLEANUP || failure.kind == RpcFailure.Kind.CANCELLED || PiExecution.reportCleanup(failure, err)) {
+                if (failure.kind == CLEANUP || PiExecution.reportCleanup(failure, err)) {
+                    throw failure;
+                }
+                if (failure.kind == RpcFailure.Kind.CANCELLED) {
+                    if (automaticQuotaGroup != null) {
+                        var snapshot = docker.codingBudget().read(ledger, elapsed(codingStarted), elapsed(started));
+                        return withAutomaticCooldown(TaskQueue.Outcome.failure("GITHUB_CODE_CANCELLED", false), snapshot);
+                    }
                     throw failure;
                 }
                 if (saved != null && resume != null) {
@@ -247,7 +257,10 @@ final class GithubDispatch {
             err.println("pi-bridge: coding execution " + execution);
             if (snapshot.stop() != null || snapshot.providerFailure() != null || !snapshot.completeAccounting()) {
                 String reason = ledgerReason(snapshot);
-                return saved == null ? partial(patch, reason, execution) : TaskQueue.Outcome.paused(reason, settlement);
+                if (saved != null) {
+                    return TaskQueue.Outcome.paused(reason, settlement);
+                }
+                return withAutomaticCooldown(partial(patch, reason, execution), snapshot);
             }
             if (!"stop".equals(result.path("stopReason").stringValue(null))) {
                 String reason = "GITHUB_CODE_INCOMPLETE";
@@ -374,7 +387,16 @@ final class GithubDispatch {
             reason = "GITHUB_CODE_" + failure.kind.name();
         }
         err.println("pi-bridge: " + reason + "; coding execution " + execution);
-        return partial(patch, reason, execution);
+        return withAutomaticCooldown(partial(patch, reason, execution), snapshot);
+    }
+
+    private TaskQueue.Outcome withAutomaticCooldown(TaskQueue.Outcome outcome, CodingBudget.Snapshot snapshot) {
+        if (automaticQuotaGroup != null && snapshot.stop() == null && snapshot.settledPrimaryQuota()) {
+            var cooldown = QuotaState.Cooldown.confirmed(automaticQuotaGroup, clock.instant(), snapshot.retryAtMillis());
+            err.println("pi-bridge: automatic quota group cooling down until " + java.time.Instant.ofEpochMilli(cooldown.eligible()));
+            return outcome.withCooldown(cooldown);
+        }
+        return outcome;
     }
 
     private static String ledgerReason(CodingBudget.Snapshot snapshot) {
@@ -406,8 +428,8 @@ final class GithubDispatch {
         return Math.max(0, (System.nanoTime() - started) / 1_000_000);
     }
 
-    private ObjectNode publishPull(TaskQueue.Publication publication, UUID task)
-            throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
+    private ObjectNode publishPull(TaskQueue.Publication publication,
+            UUID task) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
         verifyAutomatic(task);
         verifyTarget(api, publication, api.get("/repos/" + publication.slug()));
         String branch = branch(task);

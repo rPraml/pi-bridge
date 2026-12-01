@@ -81,17 +81,22 @@ final class TaskQueue {
     }
 
     record Outcome(State state, String reason, @Nullable String result, boolean cleanupFailed, @Nullable ByteBuffer verificationOutput,
-                   @Nullable StoredExecutionCheckpoint executionCheckpoint, QuotaState.@Nullable Settlement quota) {
+                   @Nullable StoredExecutionCheckpoint executionCheckpoint, QuotaState.@Nullable Settlement quota,
+                   QuotaState.@Nullable Cooldown cooldown) {
         static Outcome paused(String reason, QuotaState.@Nullable Settlement quota) {
-            return new Outcome(State.PAUSED_RECOVERY, reason, null, false, null, null, quota);
+            return new Outcome(State.PAUSED_RECOVERY, reason, null, false, null, null, quota, null);
         }
 
         static Outcome waiting(QuotaState.Settlement quota) {
-            return new Outcome(State.WAITING_QUOTA, "PROVIDER_QUOTA_EXHAUSTED", null, false, null, null, quota);
+            return new Outcome(State.WAITING_QUOTA, "PROVIDER_QUOTA_EXHAUSTED", null, false, null, null, quota, null);
         }
 
         Outcome withQuota(QuotaState.Settlement settlement) {
-            return new Outcome(state, reason, result, cleanupFailed, verificationOutput, executionCheckpoint, settlement);
+            return new Outcome(state, reason, result, cleanupFailed, verificationOutput, executionCheckpoint, settlement, cooldown);
+        }
+
+        Outcome withCooldown(QuotaState.Cooldown observed) {
+            return new Outcome(state, reason, result, cleanupFailed, verificationOutput, executionCheckpoint, quota, observed);
         }
 
         static Outcome success(JsonNode value) {
@@ -99,16 +104,16 @@ final class TaskQueue {
             if (data.length > RESULT_LIMIT) {
                 return failure("OUTPUT_LIMIT", false);
             }
-            return new Outcome(State.SUCCEEDED, "COMPLETED", new String(data, StandardCharsets.UTF_8), false, null, null, null);
+            return new Outcome(State.SUCCEEDED, "COMPLETED", new String(data, StandardCharsets.UTF_8), false, null, null, null, null);
         }
 
         static Outcome failure(String reason, boolean cleanupFailed) {
-            return new Outcome(State.FAILED, reason, null, cleanupFailed, null, null, null);
+            return new Outcome(State.FAILED, reason, null, cleanupFailed, null, null, null, null);
         }
 
         static Outcome verificationFailure(String reason, byte[] output) {
             var tail = output.length == 0 ? null : ByteBuffer.wrap(output).asReadOnlyBuffer();
-            return new Outcome(State.FAILED, reason, null, false, tail, null, null);
+            return new Outcome(State.FAILED, reason, null, false, tail, null, null, null);
         }
 
         // The caller supplies projected diagnostics, not raw RPC frames or tool output.
@@ -121,7 +126,7 @@ final class TaskQueue {
             String json = boundedDiagnostics(diagnostics);
             // Omit oversized artifacts independently; never store a truncated patch or malformed JSON.
             var checkpoint = snapshot == null && json == null ? null : new StoredExecutionCheckpoint(snapshot, json);
-            return new Outcome(state, reason, result, cleanupFailed, verificationOutput, checkpoint, quota);
+            return new Outcome(state, reason, result, cleanupFailed, verificationOutput, checkpoint, quota, cooldown);
         }
 
         private static @Nullable String boundedDiagnostics(JsonNode diagnostics) {
@@ -561,7 +566,7 @@ final class TaskQueue {
             String cleanup = outcome.cleanupFailed ? "_CLEANUP_FAILED" : "";
             String cancelReason = "CANCELLED" + cleanup;
             if (transition(connection, claim.id, State.CANCEL_REQUESTED, claim.owner, State.CANCELLED, null, null, cancelReason)) {
-                QuotaState.settle(connection, claim.id, State.CANCELLED, outcome.quota, Instant.now());
+                settleQuota(connection, claim.id, State.CANCELLED, outcome);
                 return true;
             }
             State state = outcome.state;
@@ -573,7 +578,7 @@ final class TaskQueue {
             if (!transition(connection, claim.id, State.RUNNING, claim.owner, state, null, stopping ? null : outcome.result, reason)) {
                 return false;
             }
-            QuotaState.settle(connection, claim.id, state, outcome.quota, Instant.now());
+            settleQuota(connection, claim.id, state, outcome);
             // The RUNNING/owner transition and audit succeeded in this write transaction.
             if (state == State.FAILED && outcome.executionCheckpoint != null) {
                 try (var statement = sql(connection, """
@@ -598,6 +603,13 @@ final class TaskQueue {
             }
             return true;
         });
+    }
+
+    private static void settleQuota(Connection connection, UUID id, State state, Outcome outcome) throws SQLException {
+        QuotaState.settle(connection, id, state, outcome.quota, Instant.now());
+        if (outcome.cooldown != null) {
+            outcome.cooldown.persist(connection);
+        }
     }
 
     /**

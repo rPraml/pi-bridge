@@ -6,6 +6,7 @@
 - 0.0.5: supervised GitHub coding to a tested draft PR (issue #11): exact-digest dispatch, pinned checkout, separate Docker verification, host-side publication and read-only reconciliation. No unattended execution. Owner review of repository, isolation and credential risks is mandatory before a live pilot.
 - Dispatch hardening, in order: [#16 streaming RPC and bounded diagnostics](https://github.com/rPraml/pi-bridge/issues/16), [#17 execution budgets and runaway protection](https://github.com/rPraml/pi-bridge/issues/17), [#18 quota suspension and same-task resumption](https://github.com/rPraml/pi-bridge/issues/18), then [#15 automatic dispatch](https://github.com/rPraml/pi-bridge/issues/15). Do not replay the failed #15 task.
 - 0.0.6: default-off foreground GitHub dispatch for new approved work in explicitly opted-in repositories, one attempt at a time, with reviewed base pins and separate revocable local risk acceptance. Manual quota continuation stays separate; no automatic recovery.
+- [#23 automatic quota availability detection and same-task resumption](https://github.com/rPraml/pi-bridge/issues/23) is a separate, default-off follow-up for already-authorized suspended tasks. Prefer non-generation quota signals; #15 only admits new work.
 - Authenticated MCP Streamable HTTP sharing the queue follows dispatch hardening.
 - 0.0.7: ChatGPT integration via secured Cloudflare ingress.
 - 0.1.0: controlled implementation/review loops.

@@ -103,8 +103,10 @@ final class LocalWorker {
     }
 
     // Hold the worker lock across recovery, idle polling and every isolated attempt. Never visit the regular backlog.
-    TaskQueue.@Nullable Task runGithub(QueueDatabase database, GithubGate gate, GithubAttempt work, @Nullable GithubSettled settled)
-            throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+    TaskQueue.@Nullable Task runGithub(QueueDatabase database,
+            GithubGate gate,
+            GithubAttempt work,
+            @Nullable GithubSettled settled) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
         if (concurrency != 1) {
             throw new IllegalStateException();
         }
@@ -134,8 +136,10 @@ final class LocalWorker {
         }
     }
 
-    private TaskQueue.Task githubAttempt(TaskQueue queue, TaskQueue.Claim claim, GithubAttempt work, boolean automatic)
-            throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+    private TaskQueue.Task githubAttempt(TaskQueue queue,
+            TaskQueue.Claim claim,
+            GithubAttempt work,
+            boolean automatic) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
         var attempt = new Attempt(claim, () -> work.execute(queue, claim));
         active.add(attempt);
         try {

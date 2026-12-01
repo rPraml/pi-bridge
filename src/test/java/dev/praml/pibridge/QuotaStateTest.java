@@ -124,6 +124,23 @@ final class QuotaStateTest {
     }
 
     @Test
+    void automaticCooldownSurvivesCancellationAndBlocksSupervisedClaimsForSameGroup() throws Exception {
+        var running = queue.transaction(true, c -> TaskQueue.claimGithub(c, "automatic", "reviewed", true));
+        var retry = START.plus(Duration.ofMinutes(49));
+        assertEquals(CANCEL_REQUESTED, queue.cancel(running.id()).state());
+        var cooldown = QuotaState.Cooldown.confirmed("shared", START, retry.toEpochMilli());
+        var outcome = TaskQueue.Outcome.failure("GITHUB_CODE_PROVIDER_QUOTA_EXHAUSTED", false).withCooldown(cooldown);
+        assertTrue(queue.finish(running, outcome, false));
+
+        queue = new TaskQueue(database);
+        assertEquals(CANCELLED, queue.status(running.id()).task().state());
+        assertNull(queue.status(running.id()).quota());
+        assertNull(start("shared", retry.minusMillis(1)));
+        assertNotNull(start("other", START));
+        assertNotNull(start("shared", retry));
+    }
+
+    @Test
     void incompleteAccountingRemainsUncertainEvenWhenReservationsWereRecorded() throws Exception {
         var running = Objects.requireNonNull(start("shared", START));
         var diagnostics = JSON.createObjectNode().put("requestConfidence", "reserved");

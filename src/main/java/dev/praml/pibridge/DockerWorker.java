@@ -265,14 +265,23 @@ final class DockerWorker {
         verifyCredentials();
         var credential = Files.readAttributes(auth, "unix:ino,dev,ctime", java.nio.file.LinkOption.NOFOLLOW_LINKS);
         var endpoint = Files.readAttributes(socket, "unix:ino,dev", java.nio.file.LinkOption.NOFOLLOW_LINKS);
-        return GithubStore.hash(PiRpc.JSON.createArrayNode()
-                .add(scope).add(imageId).add(user).add(network).add(model)
-                .add(auth.toString()).add(Objects.requireNonNull(credential.get("ino")).toString())
+        return GithubStore.hash(PiRpc.JSON
+                .createArrayNode()
+                .add(scope)
+                .add(imageId)
+                .add(user)
+                .add(network)
+                .add(model)
+                .add(auth.toString())
+                .add(Objects.requireNonNull(credential.get("ino")).toString())
                 .add(Objects.requireNonNull(credential.get("dev")).toString())
                 .add(Objects.requireNonNull(credential.get("ctime")).toString())
-                .add(socket.toString()).add(Objects.requireNonNull(endpoint.get("ino")).toString())
+                .add(socket.toString())
+                .add(Objects.requireNonNull(endpoint.get("ino")).toString())
                 .add(Objects.requireNonNull(endpoint.get("dev")).toString())
-                .add(codingBudget().limits().toString()).add(codingBudget().verification().toString()).toString());
+                .add(codingBudget().limits().toString())
+                .add(codingBudget().verification().toString())
+                .toString());
     }
 
     String resumeFingerprint() throws Failure {

@@ -413,6 +413,9 @@ esac
     server.lose_pull = False
     quota_resume(work, server, env, bridge, image, config, queue, auth, base, run_args, setup, status, call, reconcile, synthetic)
     if not synthetic:
+        # quota_resume stages a different auth format for durable Codex sessions. Start the
+        # one-shot fixture with its own synthetic credentials, as in --automatic-only.
+        auth.write_text(credentials)
         automatic(work, server, env, bridge, image, config, auth, credentials, base, call, docker)
 
 
@@ -450,7 +453,15 @@ def automatic(work, server, env, bridge, image, config, auth, credentials, base,
     env.pop("PI_BRIDGE_GITHUB_ACCEPT_RISK", None)
     call("github", "run", config, queue, "fixture/demo", "7", "0" * 64, base, image, '["./verify.sh","ok"]', expected=1)
     env["PI_BRIDGE_DOCKER_MODEL"] = "ignored invalid model selector"  # ignored in automatic mode
-    env.pop("PI_BRIDGE_CODING_BUDGET", None)
+    for key in ("PI_BRIDGE_QUOTA_GROUP", "PI_BRIDGE_QUOTA_REGISTRY", "PI_BRIDGE_QUOTA_SLOT", "PI_BRIDGE_QUOTA_RESUME"):
+        env.pop(key, None)
+    call(*args, expected=1)  # can't silently omit the account's quota registration
+    assert not queue.exists()
+    registry = work / "automatic-quota-registry"
+    registry.mkdir(mode=0o700)
+    group = "fixture-automatic"
+    env.update(PI_BRIDGE_QUOTA_GROUP=group, PI_BRIDGE_QUOTA_REGISTRY=str(registry),
+               PI_BRIDGE_CODING_BUDGET='{"requests":3}')
 
     def ts(offset):
         return datetime.fromtimestamp(epoch + offset, timezone.utc).isoformat(timespec="seconds")
@@ -500,7 +511,12 @@ def automatic(work, server, env, bridge, image, config, auth, credentials, base,
         assert proc.wait(timeout=23) in (130, -15, 143), log.read_text()
 
     def state(worker, number, expected):
-        until(worker, lambda: task(number)[1] == expected)
+        def settled():
+            _, actual = task(number)
+            assert actual in (None, "RUNNING", "CANCEL_REQUESTED", expected), worker[1].read_text()
+            return actual == expected
+
+        until(worker, settled)
         return task(number)[0]
 
     def get_status(id):
@@ -513,6 +529,7 @@ def automatic(work, server, env, bridge, image, config, auth, credentials, base,
     server.gets.clear()
     server.fixture_date = formatdate(epoch + 10, usegmt=True)
     start_pushes = len((work / "pushes").read_text().splitlines())
+    start_pulls = len(server.pulls)
     marker = work / "candidate-built"
     fault = work / "git-fault"
     try:
@@ -521,7 +538,17 @@ def automatic(work, server, env, bridge, image, config, auth, credentials, base,
         call(*args, expected=1)  # worker lock is held even when idle
         assert task(1000) == (None, None)
         assert other + "/issues" not in server.gets
+        call("github", "dispatch", config, work / "other-queue", expected=1)  # the group cannot use a second queue
+        # Seed the durable cooldown an earlier supervised attempt would have committed.
+        query("INSERT INTO quota_group (name, eligible) VALUES (?, ?)", group, 4000000000000)
         add(1001, "automatic first", 11, reaction=True)
+        until(worker, lambda: query("SELECT pending FROM github_revision WHERE source = 1001") == [(1,)])
+        stop(worker)
+        worker = launch()
+        before = server.gets.count(REPO + "/issues")
+        until(worker, lambda: server.gets.count(REPO + "/issues") > before + 1)
+        assert task(1001) == (None, None) and len(server.pulls) == start_pulls
+        query("UPDATE quota_group SET eligible=1 WHERE name=?", group)
         first = state(worker, 1001, "SUCCEEDED")
         status = get_status(first)
         assert status["audit"][0]["reason"] == "GITHUB_AUTOMATIC_CLAIM"
@@ -590,6 +617,36 @@ def automatic(work, server, env, bridge, image, config, auth, credentials, base,
         assert len((work / "pushes").read_text().splitlines()) == start_pushes + 3
         assert auth.read_text() == credentials
         assert query("SELECT COUNT(*) FROM tasks") == [(7,)]
+
+        # Simulate the operator reviewing and pinning the new default-branch head after a merge.
+        fault.write_text("")
+        tree = git(f"--git-dir={server.remote}", "rev-parse", base + "^{tree}")
+        merged = git(f"--git-dir={server.remote}", "-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid",
+                     "commit-tree", tree, "-p", base, "-m", "merged")
+        git(f"--git-dir={server.remote}", "update-ref", "refs/heads/main", merged)
+        add(1008, "automatic before new pin", 24)
+        server.fixture_date = formatdate(epoch + 25, usegmt=True)
+        config.write_text(accepted.replace(base, merged))
+        worker = launch()
+        until(worker, lambda: query("SELECT since FROM github_automatic") == [(ts(25).replace('+00:00', 'Z'),)])
+        add(1009, "automatic after new pin", 26)
+        fresh = state(worker, 1009, "SUCCEEDED")
+        assert get_status(fresh)["result"]["baseCommit"] == merged and task(1008) == (None, None)
+
+        add(1010, "automatic budgeted requests", 27)
+        limited = state(worker, 1010, "FAILED")
+        assert get_status(limited)["audit"][-1]["reason"] == "GITHUB_CODE_BUDGET_REQUESTS"
+        checkpoint = call("status", queue, limited, "--execution-checkpoint")["executionCheckpoint"]
+        assert checkpoint["diagnostics"]["observed"]["requests"] == 3
+        add(1011, "automatic provider quota", 28)
+        exhausted = state(worker, 1011, "FAILED")
+        assert get_status(exhausted)["audit"][-1]["reason"] == "GITHUB_CODE_PROVIDER_QUOTA_EXHAUSTED"
+        assert query("SELECT eligible FROM quota_group WHERE name=?", group)[0][0] >= int(time.time() * 1000) + 850_000
+        assert query("SELECT count(*) FROM quota_task") == [(0,)]  # no automatic session or continuation
+        add(1012, "automatic during new cooldown", 29)
+        until(worker, lambda: query("SELECT pending FROM github_revision WHERE source = 1012") == [(1,)])
+        assert task(1012) == (None, None)
+        assert len((work / "pushes").read_text().splitlines()) == start_pushes + 4
     finally:
         for proc, log in processes:
             if proc.poll() is None:
@@ -809,9 +866,9 @@ if __name__ == "__main__":
         service = Thread(target=server.serve_forever, daemon=True)
         service.start()
         QUOTA_ONLY = sys.argv[1] == "--quota-only"
-        AUTOMATIC_ONLY = sys.argv[1] == "--synthetic-docker-auto"
-        cmd = sys.argv[2:] if not QUOTA_ONLY else sys.argv[3:]
-        image = sys.argv[1] if not QUOTA_ONLY else sys.argv[2]
+        AUTOMATIC_ONLY = sys.argv[1] in ("--automatic-only", "--synthetic-docker-auto")
+        index = 2 if sys.argv[1] in ("--quota-only", "--automatic-only") else 1
+        image, *cmd = sys.argv[index:]
         try:
             with socket.socket(socket.AF_UNIX) as fixture_socket:
                 synthetic = image in ("--synthetic-docker", "--synthetic-docker-auto")
