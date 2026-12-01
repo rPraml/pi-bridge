@@ -17,10 +17,13 @@ export class ExecutionBudget {
             usageSamples: 0, costSamples: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0,
             repairs: 0, stop: null, warnings: [],
         };
+        // Provider failures belong to the segment, not the cumulative balance.
+        this.state.providerFailure = null;
         this.initialActive = this.state.activeMillis;
         this.started = this.clock();
         this.live = null;
         this.tree = null;
+        this.lastBatch = null;
         this.save();
     }
 
@@ -54,11 +57,17 @@ export class ExecutionBudget {
 
     begin(signal, summary) {
         if (signal?.aborted) throw new Error('Request was aborted');
-        if (this.state.stop) throw new Error('pi-bridge execution stopped');
+        this.checkAdmission();
         if (this.live) this.stop('CONCURRENT_REQUEST', 2, 1);
         const ticket = { summary, sent: false };
         this.live = ticket;
         return ticket;
+    }
+
+    checkAdmission() {
+        if (this.state.stop || this.state.providerFailure === 'QUOTA_EXHAUSTED') {
+            throw new Error('pi-bridge execution stopped');
+        }
     }
 
     // Only the pinned Codex SSE POST invokes this, after request construction and
@@ -66,6 +75,9 @@ export class ExecutionBudget {
     reserve(ticket, signal, model, body, context) {
         if (signal?.aborted) throw new Error('Request was aborted');
         if (ticket !== this.live || ticket.sent) this.stop('CONCURRENT_REQUEST', 2, 1);
+        // begin() precedes asynchronous request setup; a different stream may
+        // have latched a stop while this ticket was waiting for onPayload.
+        this.checkAdmission();
         this.checkActive();
         this.check('REQUESTS', this.state.requests, this.limits.requests);
         this.checkUsage();
@@ -80,8 +92,22 @@ export class ExecutionBudget {
         if (signal?.aborted) throw new Error('Request was aborted');
         this.checkActive();
         ticket.sent = true;
+        this.state.providerFailure = null;
         this.state.requests++;
         if (ticket.summary) this.state.compactions++;
+        this.save();
+    }
+
+    observeHttpError(ticket, status, text) {
+        if (ticket !== this.live || !ticket.sent || status !== 429) return;
+        let error;
+        if (text.length <= 8192) {
+            try { error = JSON.parse(text)?.error; } catch { /* No trustworthy provider code. */ }
+        }
+        // Pi's user-facing message also calls generic 429s a usage limit.
+        // Never use that message, arbitrary text, or rate_limit_exceeded as quota evidence.
+        this.state.providerFailure = error?.type === 'usage_limit_reached' || error?.code === 'usage_limit_reached'
+            ? 'QUOTA_EXHAUSTED' : 'RATE_LIMITED';
         this.save();
     }
 
@@ -124,6 +150,10 @@ export class ExecutionBudget {
         }
         if (!batch.length) return;
         const previous = messages[i];
+        // An overflow retry can replay the transcript suffix without running tools again.
+        const batchId = this.digest([previous?.responseId, previous?.timestamp, batch.map(result => result.toolCallId)]);
+        if (batchId !== null && batchId === this.lastBatch) return;
+        this.lastBatch = batchId;
         const calls = new Map((previous?.role === 'assistant' ? previous.content : []).slice(0, 64)
             .filter(part => part.type === 'toolCall').map(part => [part.id, part]));
         const nextTree = this.workspace();
@@ -134,8 +164,10 @@ export class ExecutionBudget {
         }
         // Count failed batches, not individual commands. A source change is
         // progress for repetition, but not proof that a repair succeeded.
-        this.state.repairs = batch.some(result => result.isError) ? this.state.repairs + 1 : 0;
-        this.check('FAILED_REPAIRS', this.state.repairs, this.limits.repairs);
+        if (i >= lower || i < 0) {
+            this.state.repairs = batch.every(result => result.isError === true) ? this.state.repairs + 1 : 0;
+            this.check('FAILED_REPAIRS', this.state.repairs, this.limits.repairs);
+        }
         if (nextTree === null) return;
         const distinct = new Set();
         for (const {toolCallId, toolName, content, isError} of batch) {

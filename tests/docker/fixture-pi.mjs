@@ -4,6 +4,8 @@ import fs from "node:fs";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { FileAuthStorageBackend } from "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js";
 
 const auth = "/pi-agent/auth.json";
@@ -127,7 +129,38 @@ async function probe(ip, hostOnly) {
 
 const usage = {input: 120, output: 30, cacheRead: 10, cacheWrite: 0, cost: {total: 0.001}};
 
-async function exerciseTransport(budget) {
+async function misdirected(init) {
+    // Exercise the same HTTP implementation as Pi: plain buffered POST bodies
+    // are replayed by Undici on a 421, independently of Pi's retry settings.
+    const require = createRequire("/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/package.json");
+    const { fetch } = require("undici");
+    let requests = 0;
+    let bytes = 0;
+    const server = createServer(async (req, res) => {
+        if (++requests !== 1) {
+            res.writeHead(500).end("unexpected second request");
+            return;
+        }
+        for await (const chunk of req) bytes += chunk.length;
+        res.writeHead(421).end("synthetic misdirected request");
+    });
+    try {
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const response = await fetch(`http://127.0.0.1:${server.address().port}/responses`, init);
+        assert.equal(await response.text(), "synthetic misdirected request");
+        assert.equal(response.status, 421);
+        assert.equal(requests, 1);
+        assert(bytes > 0);
+        assert.equal(String(bytes), init.headers.get("content-length"));
+        return new Response("synthetic misdirected request", {status: 421});
+    } finally {
+        server.close();
+        server.closeAllConnections();
+    }
+}
+
+async function exerciseTransport(budget, providerQuota = false) {
     // Use the pinned transport itself, not just a synthetic turn counter.
     // Docker has no network and the only fetch function is this fixture.
     const { stream } = await import("/opt/pi-bridge/pi-ai-dist/api/openai-codex-responses.js");
@@ -142,22 +175,34 @@ async function exerciseTransport(budget) {
             fetch: async (_url, init) => {
                 assert.equal(init.redirect, "error");
                 assert.equal(budget.state.requests, ++sends); // durable reservation precedes every send
-                if (sends === 1) return new Response("synthetic transient", {status: 503});
+                if (providerQuota) {
+                    return new Response(JSON.stringify({error: {type: "usage_limit_reached",
+                        message: "SYNTHETIC_RPC_PRIVATE"}}), {status: 429});
+                }
+                if (sends === 1) return misdirected(init);
                 const done = {type: "response.completed", response: {status: "completed", output: [],
                     usage: {input_tokens: 65, output_tokens: 15, input_tokens_details: {cached_tokens: 5}}}};
                 return new Response("data: " + JSON.stringify(done) + "\n\n");
             },
         }).result();
-        if (i === 0 || i >= 3) assert.equal(response.stopReason, "error");
-        else assert.equal(response.stopReason, "stop", response.errorMessage);
+        const expected = providerQuota || i === 0 || i >= 3 ? "error" : "stop";
+        assert.equal(response.stopReason, expected, response.errorMessage);
+        if (!providerQuota && i === 0) assert.match(response.errorMessage, /synthetic misdirected request/);
     }
-    assert.equal(sends, 3);
-    assert.deepEqual(budget.state.stop, {reason: "REQUESTS", observed: 3, limit: 3});
+    assert.equal(sends, providerQuota ? 1 : 3);
+    if (providerQuota) {
+        assert.equal(budget.state.providerFailure, "QUOTA_EXHAUSTED");
+        assert.equal(budget.state.stop, null);
+    } else {
+        assert.deepEqual(budget.state.stop, {reason: "REQUESTS", observed: 3, limit: 3});
+    }
 }
 
+let ignoreStats = false;
 for await (const line of createInterface({ input: process.stdin })) {
     const { id, type, message } = JSON.parse(line);
     if (type === "get_session_stats") {
+        if (ignoreStats) continue;
         emit({type: "response", id, command: type, success: true,
             data: {tokens: {input: 120, output: 30, cacheRead: 10, cacheWrite: 0, total: 160}, cost: 0.001,
                 assistantMessages: 1, toolCalls: 2, contextUsage: {tokens: 150, contextWindow: 200000},
@@ -192,10 +237,12 @@ for await (const line of createInterface({ input: process.stdin })) {
         const budget = globalThis.piBridgeBudget;
         assert(budget);
         budget.clock = () => budget.started + 1;
-        if (approved[0].text === "budgeted requests") {
-            await exerciseTransport(budget);
+        const quota = approved[0].text === "provider quota with no stats";
+        if (quota || approved[0].text === "budgeted requests") {
+            await exerciseTransport(budget, quota);
             stopReason = "error";
-        } else {
+            ignoreStats = quota;
+        } else if (approved[0].text !== "unmetered success") {
             const ticket = budget.begin(undefined, false);
             budget.reserve(ticket, undefined, {id: "synthetic"}, {input: []}, {messages: []});
             budget.finish(ticket, usage, true);

@@ -19,7 +19,6 @@ import static dev.praml.pibridge.PiRpc.JSON;
 import static dev.praml.pibridge.RpcFailure.Kind.CANCELLED;
 import static dev.praml.pibridge.RpcFailure.Kind.CLEANUP;
 import static dev.praml.pibridge.RpcFailure.Kind.PROTOCOL;
-import static dev.praml.pibridge.RpcFailure.Kind.REJECTED;
 import static dev.praml.pibridge.RpcFailure.Kind.RUN_FAILED;
 
 /**
@@ -177,14 +176,9 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
     }
 
     private static void sessionStats(PiRpc rpc, ObjectNode usage) throws RpcFailure {
-        JsonNode stats;
-        try {
-            stats = rpc.await(rpc.request(PiRpc.Command.SESSION_STATS, null));
-        } catch (RpcFailure e) {
-            if (e.kind == REJECTED) {
-                return; // Compatible with Pi executables that do not support this optional command.
-            }
-            throw e;
+        JsonNode stats = rpc.sessionStats(Duration.ofMillis(250));
+        if (stats == null) {
+            return;
         }
         copyCounts(stats, usage, "assistantMessages", "toolCalls");
         var tokens = JSON.createObjectNode();

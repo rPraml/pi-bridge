@@ -28,8 +28,9 @@ case "${1:-}" in
         # The npm pi symlink points at a prebundled CLI. Use the reviewed,
         # patched module entry instead, never the uninstrumented bundle.
         test -n "${PI_BRIDGE_CODING_LIMITS:-}"
-        NODE_OPTIONS=--import=/opt/pi-bridge/budget-runtime.mjs node /usr/local/bin/pi-bridge-budget-pi "$@" || result=$?
-        timeout 3 sh -eu -c '
+        PI_BRIDGE_BASE_COMMIT="$commit" NODE_OPTIONS=--import=/opt/pi-bridge/budget-runtime.mjs \
+            node /usr/local/bin/pi-bridge-budget-pi "$@" || result=$?
+        timeout -k 1s 2s sh -eu -c '
             temp=$(mktemp /tmp/pi-bridge-patch.XXXXXX)
             git -c core.hooksPath=/dev/null add -A -- . >&2
             git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --binary --full-index \

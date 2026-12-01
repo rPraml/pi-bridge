@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { ExecutionBudget } from '../worker/execution-budget.mjs';
+import { workspaceFingerprint } from '../worker/budget-runtime.mjs';
 
 const sample = {input: 120, output: 30, cacheRead: 1500, cacheWrite: 10, cost: {total: 0.003}};
 const model = {provider: 'fixture', id: 'test'};
@@ -161,6 +166,79 @@ test('active heartbeat stops a stuck request independently of turns or RPC traff
     assert.equal(f.saved().requests, 1);
     assert.equal(f.saved().completed, 0);
     assert.throws(() => f.budget.begin(undefined, false));
+});
+
+test('overlapping setup latches the stop before the original ticket can send', () => {
+    const f = fixture();
+    const first = f.budget.begin(undefined, false);
+    f.stop('CONCURRENT_REQUEST', () => f.budget.begin(undefined, false));
+    assert.throws(() => f.budget.reserve(first, undefined, model, {}, {messages: []}), /execution stopped/);
+    assert.equal(f.saved().requests, 0);
+});
+
+test('generic throttling and failures are not quota; confirmed quota ends the segment', () => {
+    const f = fixture({requests: 3});
+    function response(status, body) {
+        const ticket = f.budget.begin(undefined, false);
+        f.budget.reserve(ticket, undefined, model, {status, attempt: f.saved().requests}, {messages: []});
+        f.budget.observeHttpError(ticket, status, body);
+        f.budget.finish(ticket, null, false);
+    }
+    response(429, '{"error":{"code":"rate_limit_exceeded","message":"usage_limit_reached"}}');
+    assert.equal(f.saved().providerFailure, 'RATE_LIMITED');
+    response(503, '{"error":{"type":"usage_limit_reached"}}');
+    assert.equal(f.saved().providerFailure, null);
+    f.time(100);
+    response(429, '{"error":{"type":"usage_limit_reached"}}');
+    assert.equal(f.saved().providerFailure, 'QUOTA_EXHAUSTED');
+    assert.equal(f.saved().stop, null);
+    assert.throws(() => f.budget.begin(undefined, false));
+    // A trusted owner may load the same balance for a later segment in #18.
+    const resumed = fixture({requests: 3}, f.saved());
+    assert.equal(resumed.saved().providerFailure, null);
+    assert.equal(resumed.saved().activeMillis, 100);
+    resumed.stop('REQUESTS');
+    assert.equal(resumed.saved().requests, 3);
+});
+
+test('replayed results and partial-success batches do not consume the failed repair budget', () => {
+    const f = fixture({repairs: 2});
+    const failed = batch(0, {error: true});
+    f.send({messages: failed});
+    f.send({messages: structuredClone(failed)});
+    assert.equal(f.saved().repairs, 1);
+    const mixed = batch(1, {error: true, tools: 2});
+    mixed.at(-1).isError = false;
+    f.send({messages: mixed});
+    assert.equal(f.saved().repairs, 0);
+});
+
+test('staged and committed edits still appear in the pinned workspace fingerprint', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'pibridge-budget-git-'));
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+        ...args], {cwd, encoding: 'utf8'}).trim();
+    try {
+        git('init', '-q');
+        writeFileSync(join(cwd, 'file'), 'base');
+        git('add', 'file');
+        git('commit', '-qm', 'base');
+        const base = git('rev-parse', 'HEAD');
+        const fingerprint = () => workspaceFingerprint(base, cwd, () => 0);
+        const initial = fingerprint();
+        writeFileSync(join(cwd, 'file'), 'first');
+        const edited = fingerprint();
+        assert.notEqual(edited, initial);
+        assert.notEqual(edited, null);
+        git('add', 'file');
+        assert.equal(fingerprint(), edited);
+        git('commit', '-qm', 'first');
+        assert.equal(fingerprint(), edited);
+        writeFileSync(join(cwd, 'file'), 'second');
+        git('add', 'file');
+        assert.notEqual(fingerprint(), edited);
+    } finally {
+        rmSync(cwd, {force: true, recursive: true});
+    }
 });
 
 test('failed persistence means no transport entry', () => {

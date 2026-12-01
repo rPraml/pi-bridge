@@ -87,7 +87,21 @@ record CodingBudget(Duration active, Duration verification, ObjectNode limits) {
         return new DockerWorker.InvalidOptions("invalid PI_BRIDGE_CODING_BUDGET (expected bounded positive numeric limits)");
     }
 
-    record Snapshot(ObjectNode diagnostics, @Nullable Stop stop) {
+    enum ProviderFailure {
+        QUOTA_EXHAUSTED, RATE_LIMITED
+    }
+
+    record Snapshot(ObjectNode diagnostics, @Nullable Stop stop, @Nullable ProviderFailure providerFailure) {
+        boolean completeAccounting() {
+            var observed = diagnostics.path("observed");
+            long requests = observed.path("requests").longValue(0);
+            long limit = diagnostics.path("codingLimits").path("requests").longValue(0);
+            return requests > 0 && requests <= limit && requests == observed.path("completed").longValue(-1);
+        }
+    }
+
+    private static Snapshot unknown(ObjectNode diagnostics) {
+        return new Snapshot(diagnostics, null, null);
     }
 
     Snapshot read(Path ledger, long codingStageMillis, long elapsedMillis) {
@@ -104,17 +118,17 @@ record CodingBudget(Duration active, Duration verification, ObjectNode limits) {
         try (var in = Files.newInputStream(ledger)) {
             byte[] data = in.readNBytes(4097);
             if (data.length == 0 || data.length > 4096) {
-                return new Snapshot(result, null);
+                return unknown(result);
             }
             var value = JSON.readTree(data);
             if (value == null || value.path("version").intValue(-1) != 1) {
-                return new Snapshot(result, null);
+                return unknown(result);
             }
             var counts = JSON.createObjectNode();
             for (var name : COUNTERS) {
                 var field = value.path(name);
                 if (!field.isIntegralNumber() || !field.canConvertToLong() || field.longValue() < 0) {
-                    return new Snapshot(result, null);
+                    return unknown(result);
                 }
                 counts.put(name, field.longValue());
             }
@@ -126,7 +140,22 @@ record CodingBudget(Duration active, Duration verification, ObjectNode limits) {
             if (completed > requests || usage > completed || cost > completed || counts
                     .path("compactions")
                     .longValue() > requests || !nonNegative(usd)) {
-                return new Snapshot(result, null);
+                return unknown(result);
+            }
+            var termination = value.path("stop");
+            var stop = Stop.read(termination.path("reason"));
+            var stopObserved = termination.path("observed");
+            var stopLimit = termination.path("limit");
+            if (!termination.isNull() && (stop == null || !nonNegative(stopObserved) || !nonNegative(stopLimit))) {
+                return unknown(result);
+            }
+            var providerFailure = switch (value.path("providerFailure").stringValue("")) {
+                case "QUOTA_EXHAUSTED" -> ProviderFailure.QUOTA_EXHAUSTED;
+                case "RATE_LIMITED" -> ProviderFailure.RATE_LIMITED;
+                default -> null;
+            };
+            if (providerFailure != null && requests == 0) {
+                return unknown(result);
             }
             if (usage == 0) {
                 counts.remove(USAGE);
@@ -146,18 +175,19 @@ record CodingBudget(Duration active, Duration verification, ObjectNode limits) {
                     warnings.add(warning.name());
                 }
             }
-            var termination = value.path("stop");
-            var stop = Stop.read(termination.path("reason"));
-            if (stop != null && nonNegative(termination.path("observed")) && nonNegative(termination.path("limit"))) {
+            if (stop != null) {
                 result
                         .putObject("stop")
                         .put("reason", stop.name())
-                        .put("observed", termination.path("observed").doubleValue())
-                        .put("limit", termination.path("limit").doubleValue());
+                        .put("observed", stopObserved.doubleValue())
+                        .put("limit", stopLimit.doubleValue());
             }
-            return new Snapshot(result, stop);
+            if (providerFailure != null) {
+                result.put("providerFailure", providerFailure.name());
+            }
+            return new Snapshot(result, stop, providerFailure);
         } catch (IOException | JacksonException e) {
-            return new Snapshot(result, null);
+            return unknown(result);
         }
     }
 

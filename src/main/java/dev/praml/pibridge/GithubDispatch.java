@@ -132,8 +132,8 @@ final class GithubDispatch {
             var codingRpc = result.path("codingRpc");
             execution.set("codingRpc", codingRpc);
             err.println("pi-bridge: coding execution " + execution);
-            if (snapshot.stop() != null || !execution.has("observed")) {
-                return partial(patch, budgetReason(snapshot), execution);
+            if (snapshot.stop() != null || snapshot.providerFailure() != null || !snapshot.completeAccounting()) {
+                return partial(patch, ledgerReason(snapshot), execution);
             }
             if (!"stop".equals(result.path("stopReason").stringValue(null))) {
                 return partial(patch, "GITHUB_CODE_INCOMPLETE", execution);
@@ -197,16 +197,8 @@ final class GithubDispatch {
             execution.set("codingRpc", failure.rpcDiagnostics);
         }
         String reason;
-        if (snapshot.stop() != null) {
-            reason = budgetReason(snapshot);
-        } else if (failure.kind == RpcFailure.Kind.TIMEOUT) {
-            reason = "GITHUB_CODE_BUDGET_ACTIVE_TIME";
-            execution
-                    .putObject("stop")
-                    .put("reason", "ACTIVE_TIME")
-                    .put("observed", elapsed(codingStarted))
-                    .put("limit", docker.codingBudget().active().toMillis());
-            execution.put("activeTimeEstimated", true);
+        if (snapshot.stop() != null || snapshot.providerFailure() != null) {
+            reason = ledgerReason(snapshot);
         } else {
             reason = "GITHUB_CODE_" + failure.kind.name();
         }
@@ -214,8 +206,17 @@ final class GithubDispatch {
         return partial(patch, reason, execution);
     }
 
-    private static String budgetReason(CodingBudget.Snapshot snapshot) {
-        return snapshot.stop() == null ? "GITHUB_CODE_BUDGET_TELEMETRY" : "GITHUB_CODE_BUDGET_" + snapshot.stop().name();
+    private static String ledgerReason(CodingBudget.Snapshot snapshot) {
+        if (snapshot.stop() == CodingBudget.Stop.UNSUPPORTED_TRANSPORT) {
+            return "GITHUB_CODE_UNSUPPORTED_TRANSPORT";
+        }
+        if (snapshot.stop() != null) {
+            return "GITHUB_CODE_BUDGET_" + snapshot.stop().name();
+        }
+        if (snapshot.providerFailure() != null) {
+            return "GITHUB_CODE_PROVIDER_" + snapshot.providerFailure().name();
+        }
+        return "GITHUB_CODE_BUDGET_TELEMETRY";
     }
 
     private static TaskQueue.Outcome partial(Path patch, String reason, ObjectNode diagnostics) throws IOException {

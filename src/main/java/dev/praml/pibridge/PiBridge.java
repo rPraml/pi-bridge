@@ -97,7 +97,7 @@ public final class PiBridge {
             err.println("pi-bridge: " + e.getMessage());
             PiExecution.reportCleanup(e, err);
             return switch (e.kind) {
-                case TIMEOUT -> 124;
+                case TIMEOUT, SHUTDOWN_TIMEOUT -> 124;
                 case CANCELLED -> 130;
                 default -> 1;
             };

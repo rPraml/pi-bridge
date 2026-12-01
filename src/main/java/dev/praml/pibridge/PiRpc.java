@@ -28,6 +28,7 @@ import static dev.praml.pibridge.RpcFailure.Kind.EXIT;
 import static dev.praml.pibridge.RpcFailure.Kind.IO;
 import static dev.praml.pibridge.RpcFailure.Kind.PROTOCOL;
 import static dev.praml.pibridge.RpcFailure.Kind.REJECTED;
+import static dev.praml.pibridge.RpcFailure.Kind.SHUTDOWN_TIMEOUT;
 import static dev.praml.pibridge.RpcFailure.Kind.START;
 import static dev.praml.pibridge.RpcFailure.Kind.TIMEOUT;
 
@@ -133,9 +134,27 @@ final class PiRpc implements AutoCloseable {
         return await(ticket.response);
     }
 
-    private <T> T await(CompletableFuture<T> answer) throws RpcFailure {
+    @Nullable JsonNode sessionStats(Duration wait) throws RpcFailure {
+        var ticket = request(Command.SESSION_STATS, null);
+        long storageGrace = Duration.ofSeconds(4).toNanos();
+        long available = Math.max(0, remaining(deadline) - storageGrace);
         try {
-            T result = answer.get(remaining(deadline), TimeUnit.NANOSECONDS);
+            return await(ticket.response, Math.min(wait.toNanos(), available));
+        } catch (RpcFailure e) {
+            if (e.kind == TIMEOUT || e.kind == REJECTED) {
+                return null; // Optional sample. A late reply stays correlated until exit.
+            }
+            throw e;
+        }
+    }
+
+    private <T> T await(CompletableFuture<T> answer) throws RpcFailure {
+        return await(answer, remaining(deadline));
+    }
+
+    private <T> T await(CompletableFuture<T> answer, long waitNanos) throws RpcFailure {
+        try {
+            T result = answer.get(waitNanos, TimeUnit.NANOSECONDS);
             if (Thread.currentThread().isInterrupted()) {
                 throw new RpcFailure(CANCELLED);
             }
@@ -187,7 +206,7 @@ final class PiRpc implements AutoCloseable {
                 }
             }
             synchronized (this) {
-                if (!finishing || !pending.isEmpty()) {
+                if (!finishing || hasRequiredReply()) {
                     fail(EOF);
                 }
             }
@@ -293,10 +312,14 @@ final class PiRpc implements AutoCloseable {
         finish(SHUTDOWN_GRACE);
     }
 
+    private boolean hasRequiredReply() {
+        return pending.values().stream().anyMatch(call -> call.command() != Command.SESSION_STATS);
+    }
+
     void finish(Duration grace) throws RpcFailure {
         synchronized (this) {
             checkFailure();
-            if (!pending.isEmpty() || finishing) {
+            if (hasRequiredReply() || finishing) {
                 throw new RpcFailure(PROTOCOL);
             }
             finishing = true;
@@ -310,8 +333,11 @@ final class PiRpc implements AutoCloseable {
             synchronized (this) {
                 checkFailure();
             }
-            if (!drained || remaining(deadline) == 0) {
+            if (remaining(deadline) == 0) {
                 throw new RpcFailure(TIMEOUT);
+            }
+            if (!drained) {
+                throw new RpcFailure(SHUTDOWN_TIMEOUT);
             }
             if (process.exitValue() != 0) {
                 throw new RpcFailure(EXIT);

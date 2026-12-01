@@ -285,6 +285,19 @@ esac
     assert len(pushes.read_text().splitlines()) == len(server.posts) // 2 == 1
     call("github", "reconcile", config, queue, budget_task, expected=1)
 
+    for comment, reason in (("provider quota with no stats", "GITHUB_CODE_PROVIDER_QUOTA_EXHAUSTED"),
+                            ("unmetered success", "GITHUB_CODE_BUDGET_TELEMETRY")):
+        task = call(*run_args(setup(comment)), expected=1)["task"]
+        assert status(task)["audit"][-1]["reason"] == reason
+        checkpoint = call("status", queue, task, "--execution-checkpoint")["executionCheckpoint"]
+        assert b"+changed" in b64decode(checkpoint["patchBase64"])
+        assert checkpoint["diagnostics"]["tokenConfidence"] == "unknown"
+        assert not checkpoint["diagnostics"].get("stop")
+        if comment == "provider quota with no stats":
+            assert checkpoint["diagnostics"]["providerFailure"] == "QUOTA_EXHAUSTED"
+            assert "usage" not in checkpoint["diagnostics"]["codingRpc"]
+        assert len(pushes.read_text().splitlines()) == len(server.posts) // 2 == 1
+
     for comment, check, reason in (("reject symlink", "ok", "GITHUB_PATCH"), ("reject workflow", "ok", "GITHUB_PATCH"),
                                     ("oversized RPC payload", "ok", "GITHUB_CODE_RPC_PAYLOAD_LIMIT"),
                                     ("verifier must fail", "fail", "GITHUB_TEST")):
