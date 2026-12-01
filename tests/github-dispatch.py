@@ -195,7 +195,8 @@ esac
     def call(*args, expected=0, prompt=None):
         proc = subprocess.run([*bridge, *args], env=env, input=prompt, text=True, capture_output=True, timeout=85)
         if args[:2] == ("github", "run"):
-            for marker in ("SYNTHETIC_SUCCESS_OUTPUT", "SYNTHETIC_VERIFIER_", "SYNTHETIC_TRUNCATED_PREFIX"):
+            for marker in ("SYNTHETIC_SUCCESS_OUTPUT", "SYNTHETIC_VERIFIER_", "SYNTHETIC_TRUNCATED_PREFIX",
+                           "SYNTHETIC_RPC_PRIVATE"):
                 assert marker not in proc.stdout + proc.stderr
             if proc.returncode != expected and proc.stdout:
                 task = json.loads(proc.stdout).get("task")
@@ -248,6 +249,12 @@ esac
     assert len(call("list", queue)) == 1 and not pushes.read_text() and not server.posts
     ok = call(*run_args(digest))
     assert ok["pullRequest"].endswith("/pull/10") and ok["threadNotified"]
+    rpc = ok["codingRpc"]
+    assert rpc["stdoutBytes"] > 8 * 1024 * 1024 and rpc["stderrBytes"] > 1024 * 1024
+    assert rpc["records"] > 160 and rpc["largestFrameBytes"] > 256 * 1024
+    assert rpc["usage"] == {"tokens": {"input": 120, "output": 30, "cacheRead": 10, "cacheWrite": 0, "total": 160},
+                            "cost": 0.001, "assistantMessages": 1, "toolCalls": 2,
+                            "contextUsage": {"tokens": 150, "contextWindow": 200000}}
     assert status(backlog)["task"]["state"] == "QUEUED"
     assert status(ok["task"])["result"] == ok
     assert status(ok["task"], diagnostics=True)["verificationOutput"] is None
@@ -261,6 +268,7 @@ esac
     call(*run_args(digest), expected=1)  # same revision cannot replay
 
     for comment, check, reason in (("reject symlink", "ok", "GITHUB_PATCH"), ("reject workflow", "ok", "GITHUB_PATCH"),
+                                    ("oversized RPC payload", "ok", "GITHUB_CODE_RPC_PAYLOAD_LIMIT"),
                                     ("verifier must fail", "fail", "GITHUB_TEST")):
         failed = call(*run_args(setup(comment), check), expected=1)
         normal = status(failed["task"])

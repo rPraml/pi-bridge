@@ -118,16 +118,26 @@ public final class SyntheticPi {
                 case "eof" -> {
                     return;
                 }
-                case "long-line" -> System.out.print("x".repeat(PiRpc.FRAME_LIMIT + 1));
-                case "stdout-flood" -> {
-                    String event = "{\"type\":\"message_update\",\"data\":\"" + "x".repeat(64 * 1024) + "\"}";
-                    for (int i = 0; i < 129; i++) {
-                        emit(event);
+                case "wire-limit" -> {
+                    System.out.print("{\"type\":\"agent_end\",\"messages\":[\"");
+                    byte[] chunk = "x".repeat(64 * 1024).getBytes(StandardCharsets.UTF_8);
+                    for (int i = 0; i < 520; i++) {
+                        System.out.write(chunk);
+                        System.out.flush();
                     }
                 }
-                case "stderr-flood" -> {
-                    System.err.print(MARKER);
-                    System.err.print("x".repeat(PiRpc.STDERR_LIMIT));
+                case "payload-limit" -> response(first, JSON.createObjectNode().put("value", "x".repeat(PiRpc.FRAME_LIMIT)));
+                case "structure-limit" -> emit("{\"type\":\"agent_end\",\"messages\":" + "[".repeat(65) + "0" + "]".repeat(65) + "}");
+                case "malformed-advisory" -> emit("{\"type\":\"agent_end\",\"messages\":[{\"a\":1,\"a\":2}]}");
+                case "high-traffic" -> {
+                    String event = "{\"type\":\"message_update\",\"delta\":\"" + "x".repeat(64 * 1024) + "\"}";
+                    for (int i = 0; i < 160; i++) {
+                        emit(event);
+                        System.err.print(MARKER + "x".repeat(8192));
+                    }
+                    // Put type after a large unused field. UTF-8 needs to survive chunk splits.
+                    emit("{\"messages\":[\"" + "x".repeat(8191) + "界".repeat(110_000) + "\"],\"type\":\"agent_end\"}\r");
+                    response(first, JSON.createObjectNode().put("isStreaming", false));
                 }
                 case "tree" -> {
                     String classPath = System.getProperty("java.class.path");

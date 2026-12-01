@@ -235,7 +235,7 @@ final class DockerWorker {
         }
         String name = "pibridge-" + scope + "-" + claim.id();
         try (var container = new Container(name, checkout)) {
-            return PiExecution.exchange(command("start", "--attach", "--interactive", container.id), timeout, prompt);
+            return PiExecution.exchange(command("start", "--attach", "--interactive", container.id), timeout, prompt, checkout != null);
         }
     }
 

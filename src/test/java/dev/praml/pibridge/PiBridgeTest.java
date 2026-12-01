@@ -83,9 +83,10 @@ class PiBridgeTest {
             wrong-command, PROTOCOL
             invalid-success, PROTOCOL
             eof, EOF
-            long-line, OUTPUT_LIMIT
-            stdout-flood, OUTPUT_LIMIT
-            stderr-flood, OUTPUT_LIMIT
+            wire-limit, RPC_FRAME_LIMIT
+            payload-limit, RPC_PAYLOAD_LIMIT
+            structure-limit, RPC_STRUCTURE_LIMIT
+            malformed-advisory, PROTOCOL
             rejected, REJECTED
             bad-exit, EXIT
             late-invalid, PROTOCOL
@@ -95,6 +96,12 @@ class PiBridgeTest {
         assertEquals(1, result.code);
         assertEquals("", result.out);
         assertEquals("pi-bridge: " + error.diagnostic + System.lineSeparator(), result.err);
+    }
+
+    @Test
+    void validHighVolumeAndLargeAdvisoryFrameDoNotTerminateRpc() throws Exception {
+        Result result = cli("state", "high-traffic", "");
+        assertEquals(new Result(0, "{\"isStreaming\":false}" + System.lineSeparator(), ""), result);
     }
 
     @ParameterizedTest

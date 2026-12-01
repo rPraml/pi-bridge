@@ -86,8 +86,27 @@ match args[0]:
             print(json.dumps(event), flush=True)
 
         emit({"type": "response", "id": request["id"], "command": "prompt", "success": True, "data": {"disposition": "started"}})
+        if text == "approved revision changed":
+            delta = "SYNTHETIC_RPC_PRIVATE" + "x" * (64 * 1024)
+            for _ in range(160):
+                emit({"type": "message_update", "usage": {}, "assistantMessageEvent":
+                      {"type": "text_delta", "contentIndex": 0, "delta": delta}})
+                print("SYNTHETIC_RPC_PRIVATE" + "x" * 8192, file=sys.stderr, flush=True)
+            emit({"messages": [{"role": "toolResult", "content": [{"type": "text", "text": delta}]}] * 6,
+                  "type": "agent_end", "willRetry": False})
+        if text == "oversized RPC payload":
+            emit({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+                                                    "content": [{"type": "text", "text": "x" * 270000}]}})
+            sys.stdin.read()
+            sys.exit(0)
         emit({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": []}})
         emit({"type": "agent_settled", "aborted": False})
+        stats = json.loads(sys.stdin.readline())
+        assert stats["type"] == "get_session_stats"
+        emit({"type": "response", "id": stats["id"], "command": stats["type"], "success": True,
+              "data": {"tokens": {"input": 120, "output": 30, "cacheRead": 10, "cacheWrite": 0, "total": 160},
+                       "cost": 0.001, "assistantMessages": 1, "toolCalls": 2,
+                       "contextUsage": {"tokens": 150, "contextWindow": 200000}, "sessionFile": "SYNTHETIC_RPC_PRIVATE"}})
         assert sys.stdin.read() == ""
         with TemporaryDirectory() as scratch:
             work = Path(scratch)

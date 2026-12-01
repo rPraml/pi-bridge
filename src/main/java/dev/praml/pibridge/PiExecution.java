@@ -13,11 +13,13 @@ import java.util.List;
 import java.util.Map;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import static dev.praml.pibridge.PiRpc.JSON;
 import static dev.praml.pibridge.RpcFailure.Kind.CANCELLED;
 import static dev.praml.pibridge.RpcFailure.Kind.CLEANUP;
 import static dev.praml.pibridge.RpcFailure.Kind.PROTOCOL;
+import static dev.praml.pibridge.RpcFailure.Kind.REJECTED;
 import static dev.praml.pibridge.RpcFailure.Kind.RUN_FAILED;
 
 /**
@@ -57,13 +59,36 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
     }
 
     static JsonNode exchange(ProcessBuilder builder, Duration timeout, @Nullable String message) throws RpcFailure {
+        return exchange(builder, timeout, message, false);
+    }
+
+    static JsonNode exchange(ProcessBuilder builder, Duration timeout, @Nullable String message, boolean dispatch) throws RpcFailure {
         checkInterrupted();
         try (var rpc = new PiRpc(builder, timeout)) {
-            checkInterrupted();
-            JsonNode result = message == null ? state(rpc) : prompt(rpc, message);
-            rpc.finish();
-            return result;
+            ObjectNode usage = dispatch ? JSON.createObjectNode() : null;
+            try {
+                checkInterrupted();
+                ObjectNode result = message == null ? state(rpc) : prompt(rpc, message, usage);
+                rpc.finish();
+                if (usage != null) {
+                    result.set("codingRpc", diagnostics(rpc, usage));
+                }
+                return result;
+            } catch (RpcFailure e) {
+                if (usage != null) {
+                    e.rpcDiagnostics = diagnostics(rpc, usage);
+                }
+                throw e;
+            }
         }
+    }
+
+    private static ObjectNode diagnostics(PiRpc rpc, ObjectNode usage) {
+        var result = rpc.outputStats();
+        if (!usage.isEmpty()) {
+            result.set("usage", usage);
+        }
+        return result;
     }
 
     static boolean reportCleanup(Throwable error, PrintStream err) {
@@ -108,7 +133,7 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
         return builder;
     }
 
-    private static JsonNode state(PiRpc rpc) throws RpcFailure {
+    private static ObjectNode state(PiRpc rpc) throws RpcFailure {
         JsonNode data = rpc.await(rpc.request(PiRpc.Command.STATE, null));
         JsonNode streaming = data.path("isStreaming");
         if (!streaming.isBoolean()) {
@@ -117,7 +142,7 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
         return JSON.createObjectNode().put("isStreaming", streaming.asBoolean());
     }
 
-    private static JsonNode prompt(PiRpc rpc, String message) throws RpcFailure {
+    private static ObjectNode prompt(PiRpc rpc, String message, @Nullable ObjectNode usage) throws RpcFailure {
         JsonNode data = rpc.await(rpc.request(PiRpc.Command.PROMPT, message));
         String disposition = data.path("disposition").stringValue(null);
         if ("handled".equals(disposition)) {
@@ -128,6 +153,9 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
             throw new RpcFailure(PROTOCOL);
         }
         var run = rpc.awaitSettlement();
+        if (usage != null) {
+            sessionStats(rpc, usage);
+        }
         JsonNode assistant = run.assistant();
         if (run.aborted() || assistant == null) {
             throw new RpcFailure(RUN_FAILED);
@@ -152,6 +180,42 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
             }
         }
         return result;
+    }
+
+    private static void sessionStats(PiRpc rpc, ObjectNode usage) throws RpcFailure {
+        JsonNode stats;
+        try {
+            stats = rpc.await(rpc.request(PiRpc.Command.SESSION_STATS, null));
+        } catch (RpcFailure e) {
+            if (e.kind == REJECTED) {
+                return; // Compatible with Pi executables that do not support this optional command.
+            }
+            throw e;
+        }
+        copyCounts(stats, usage, "assistantMessages", "toolCalls");
+        var tokens = JSON.createObjectNode();
+        copyCounts(stats.path("tokens"), tokens, "input", "output", "cacheRead", "cacheWrite", "total");
+        if (!tokens.isEmpty()) {
+            usage.set("tokens", tokens);
+        }
+        var context = JSON.createObjectNode();
+        copyCounts(stats.path("contextUsage"), context, "tokens", "contextWindow");
+        if (!context.isEmpty()) {
+            usage.set("contextUsage", context);
+        }
+        JsonNode cost = stats.path("cost");
+        if (cost.isNumber() && Double.isFinite(cost.doubleValue()) && cost.doubleValue() >= 0) {
+            usage.put("cost", cost.doubleValue());
+        }
+    }
+
+    private static void copyCounts(JsonNode from, ObjectNode to, String... names) {
+        for (String name : names) {
+            JsonNode number = from.path(name);
+            if (number.isIntegralNumber() && number.canConvertToLong() && number.longValue() >= 0) {
+                to.put(name, number.longValue());
+            }
+        }
     }
 
     static final class Scratch implements AutoCloseable {

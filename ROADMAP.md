@@ -4,7 +4,8 @@
 - 0.0.3: Host `gh` issue polling, verified approvals, comments and status, and tested Linux Native Image support; no external execution without an isolated adapter.
 - 0.0.4: OS-isolated execution (issue #3: supervised local Docker worker and credential separation).
 - 0.0.5: supervised GitHub coding to a tested draft PR (issue #11): exact-digest dispatch, pinned checkout, separate Docker verification, host-side publication and read-only reconciliation. No unattended execution. Owner review of repository, isolation and credential risks is mandatory before a live pilot.
-- 0.0.6: authenticated MCP Streamable HTTP sharing the queue.
+- Dispatch hardening, in order: [#16 streaming RPC and bounded diagnostics](https://github.com/rPraml/pi-bridge/issues/16), [#17 execution budgets and runaway protection](https://github.com/rPraml/pi-bridge/issues/17), [#18 quota suspension and same-task resumption](https://github.com/rPraml/pi-bridge/issues/18), then continue [#15 automatic dispatch](https://github.com/rPraml/pi-bridge/issues/15). Do not replay the failed #15 task.
+- Authenticated MCP Streamable HTTP sharing the queue follows dispatch hardening.
 - 0.0.7: ChatGPT integration via secured Cloudflare ingress.
 - 0.1.0: controlled implementation/review loops.
 
