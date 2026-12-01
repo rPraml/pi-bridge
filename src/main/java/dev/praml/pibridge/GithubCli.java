@@ -201,9 +201,20 @@ final class GithubCli {
             Clock clock) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
         var id = UUID.fromString(args[4]);
         var queue = new TaskQueue(database);
-        var initial = queue.transaction(false, connection -> QuotaState.read(connection, id));
-        if (initial == null) {
+        var initial = queue.status(id);
+        var info = initial.quota();
+        if (info == null) {
             return notReady(err);
+        }
+        // A cooldown is a not-before time, not evidence that the provider has capacity.
+        // Unconfirmed invocations only inspect the queue, even after the cooldown has expired.
+        var initialState = initial.task().state();
+        boolean suspended = initialState == TaskQueue.State.WAITING_QUOTA;
+        boolean active = initialState == TaskQueue.State.RUNNING || initialState == TaskQueue.State.CANCEL_REQUESTED;
+        if (!"owner-confirmed".equals(env.get("PI_BRIDGE_QUOTA_RESUME")) || (!suspended && !active) || (suspended && Instant
+                .parse(info.path("nextProbeAt").stringValue())
+                .isAfter(clock.instant()))) {
+            return reportResume(out, initial.task());
         }
         String registryValue = env.get("PI_BRIDGE_QUOTA_REGISTRY");
         require(registryValue != null);
@@ -256,31 +267,18 @@ final class GithubCli {
                 return q.transaction(true, c -> QuotaState.claim(c, id, saved, owner, clock.instant()));
             }
         };
-        boolean watch = "1".equals(env.get("PI_BRIDGE_QUOTA_WATCH"));
-        do {
-            TaskQueue.@Nullable Task task;
-            try {
-                task = new LocalWorker(docker, err).runGithub(database, gate, dispatch::execute);
-            } catch (TaskQueue.Refusal e) {
-                if (!watch || e.kind != TaskQueue.Refusal.Kind.WORKER_LOCKED) {
-                    throw e;
-                }
-                task = null;
-            }
-            var status = queue.status(id);
-            if (task != null && task.state() == TaskQueue.State.SUCCEEDED) {
-                out.println(status.result());
-                return 0;
-            }
-            if (status.task().state() != TaskQueue.State.WAITING_QUOTA || !watch) {
-                out.println(JSON.createObjectNode().put("task", id.toString()).put("state", status.task().state().name()));
-                return status.task().state() == TaskQueue.State.WAITING_QUOTA ? 0 : 1;
-            }
-            var info = Objects.requireNonNull(status.quota());
-            long left = Instant.parse(info.path("nextProbeAt").stringValue()).toEpochMilli() - clock.millis();
-            Thread.sleep(Duration.ofMillis(Math.clamp(left, 1_000, 30_000)));
-        } while (!Thread.currentThread().isInterrupted());
-        throw new InterruptedException();
+        var task = new LocalWorker(docker, err).runGithub(database, gate, dispatch::execute);
+        var status = queue.status(id);
+        if (task != null && task.state() == TaskQueue.State.SUCCEEDED) {
+            out.println(status.result());
+            return 0;
+        }
+        return reportResume(out, status.task());
+    }
+
+    private static int reportResume(PrintStream out, TaskQueue.Task task) {
+        out.println(JSON.createObjectNode().put("task", task.id().toString()).put("state", task.state().name()));
+        return task.state() == TaskQueue.State.WAITING_QUOTA ? 0 : 1;
     }
 
     private static boolean revalidate(TaskQueue queue,

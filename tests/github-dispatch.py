@@ -84,6 +84,13 @@ class Routes(BaseHTTPRequestHandler):
         elif path == ID + "/issues/7/comments":
             self.reply(self.server.notices)
         elif path in self.server.routes:
+            race = self.server.edit_during_reactions
+            if race is not None and path == race[0]:
+                if race[1] == 1:
+                    self.server.routes[path.removesuffix("/reactions")]["body"] += " (edited during approval lookup)"
+                    self.server.edit_during_reactions = None
+                else:
+                    self.server.edit_during_reactions = (path, race[1] - 1)
             self.reply(self.server.routes[path])
         else:
             self.reply({"message": "synthetic missing ref or route"}, 404)
@@ -193,7 +200,8 @@ esac
         docker = str(fixture)
         env.update(PI_BRIDGE_TEST_DOCKER=docker, PI_BRIDGE_DOCKER_SOCKET=str(work / "docker.sock"))
     for key in ("PI_BRIDGE_DOCKER_SSH_KEY", "PI_BRIDGE_DOCKER_KNOWN_HOSTS", "PI_BRIDGE_DOCKER_AUTH_FILE", "PI_BRIDGE_GITHUB_ACCEPT_RISK",
-                "PI_BRIDGE_QUOTA_GROUP", "PI_BRIDGE_QUOTA_SLOT", "PI_BRIDGE_QUOTA_REGISTRY", "PI_BRIDGE_QUOTA_WATCH", "PI_BRIDGE_DOCKER_MODEL"):
+                "PI_BRIDGE_QUOTA_GROUP", "PI_BRIDGE_QUOTA_SLOT", "PI_BRIDGE_QUOTA_REGISTRY", "PI_BRIDGE_QUOTA_RESUME",
+                "PI_BRIDGE_QUOTA_WATCH", "PI_BRIDGE_DOCKER_MODEL"):
         env.pop(key, None)
     queue = work / "queue"
 
@@ -213,10 +221,11 @@ esac
 
     def setup(text):
         number = next(comments)
-        author = FIXTURE["ALICE"] if text != "quota fixture revoked" else {"id": 854, "login": "guest", "type": "User"}
+        reaction_approved = text in ("quota fixture revoked", "quota fixture edited-reactions", "quota fixture edited-publication")
+        author = {"id": 854, "login": "guest", "type": "User"} if reaction_approved else FIXTURE["ALICE"]
         item = FIXTURE["comment"](number, author, text, FIXTURE["timestamp"](60 + number))
         path = REPO + "/issues/comments/" + str(number)
-        if text == "quota fixture revoked":
+        if reaction_approved:
             item["reactions"] = {"+1": 1}
             server.routes[path + "/reactions"] = [{"id": 2000, "user": FIXTURE["ALICE"], "content": "+1",
                                                     "created_at": FIXTURE["timestamp"](160 + number)}]
@@ -243,6 +252,7 @@ esac
                      REPO: {"id": 50, "full_name": "fixture/demo", "default_branch": "main", "permissions": {"push": True}},
                      REPO + "/issues/7": thread, ID + "/issues/7": thread}
     server.posts, server.pulls, server.notices = [], [], []
+    server.edit_during_reactions = None
     server.lose_pull = False
     comments = iter(range(21, 100))
     call("github", "poll", config, queue, "--once")
@@ -389,9 +399,13 @@ esac
 def quota_resume(work, server, env, bridge, image, config, queue, auth, base, run_args, setup, status, call, reconcile, synthetic):
     from base64 import b64encode
     from datetime import datetime
-    token = b64encode(b'{"https://api.openai.com/auth":{"chatgpt_account_id":"fixture"}}').decode()
-    creds = json.dumps({"openai-codex": {"type": "oauth", "access": "dummy." + token + ".dummy",
-                                         "refresh": "FIXTURE_NOT_A_SECRET", "expires": 4000000000000}})
+
+    def credentials(account):
+        token = b64encode(json.dumps({"https://api.openai.com/auth": {"chatgpt_account_id": account}}).encode()).decode()
+        return json.dumps({"openai-codex": {"type": "oauth", "access": "dummy." + token + ".dummy",
+                                            "refresh": "FIXTURE_NOT_A_SECRET", "expires": 4000000000000}})
+
+    creds = credentials("fixture")
     auth.write_text(creds)
     registry = work / "quota-registry"
     registry.mkdir(mode=0o700)
@@ -435,8 +449,20 @@ def quota_resume(work, server, env, bridge, image, config, queue, auth, base, ru
     before = len(server.posts)
     task, private = suspend("ordinary")
     assert resume(task)["state"] == "WAITING_QUOTA"
-    assert status(task)["quota"]["probeCount"] == 0
     until_eligible(task)
+    # Neither a past cooldown nor the old watcher option authorizes generation.
+    env["PI_BRIDGE_QUOTA_WATCH"] = "1"
+    socket = env.pop("PI_BRIDGE_DOCKER_SOCKET", None)
+    env["PI_BRIDGE_DOCKER_SOCKET"] = str(work / "nonexistent-docker.sock")
+    assert resume(task)["state"] == "WAITING_QUOTA"
+    env.pop("PI_BRIDGE_DOCKER_SOCKET")
+    if socket is not None:
+        env["PI_BRIDGE_DOCKER_SOCKET"] = socket
+    env.pop("PI_BRIDGE_QUOTA_WATCH")
+    q = status(task)["quota"]
+    assert q["probeCount"] == 0 and q["execution"]["observed"]["requests"] == 2
+    assert not (private / "2").exists()
+    env["PI_BRIDGE_QUOTA_RESUME"] = "owner-confirmed"
     assert resume(task)["state"] == "WAITING_QUOTA"
     retried = status(task)["quota"]
     assert retried["generation"] == 2 and retried["probeCount"] == 1
@@ -444,6 +470,7 @@ def quota_resume(work, server, env, bridge, image, config, queue, auth, base, ru
     assert retried["execution"]["observed"]["input"] == 60 and retried["execution"]["tokenConfidence"] == "partial"
     assert not (private / "1" / "workspace" / "second").exists()
     assert len(server.posts) == before
+    assert resume(task)["state"] == "WAITING_QUOTA"  # confirmation cannot bypass the cooldown
     until_eligible(task)
     done = resume(task)
     assert done["task"] == task and done["threadNotified"] and len(server.posts) == before + 2
@@ -453,6 +480,12 @@ def quota_resume(work, server, env, bridge, image, config, queue, auth, base, ru
     assert q["execution"]["observed"]["input"] == 180
     assert (private / "1" / "workspace" / "effects").read_text() == 'first\n'
     assert (private / "3" / "workspace" / "effects").read_text() == 'first\nsecond\n'
+    if not synthetic:
+        ref = "refs/heads/pi-bridge/task-" + task
+        assert git(f"--git-dir={server.remote}", "show", ref + ":tracked.ignored") == "working"
+        assert not git(f"--git-dir={server.remote}", "ls-tree", ref, "progress.ignored")
+        tree = private / "3" / "workspace"
+        assert (tree / ".git/index").read_bytes() == (tree / "index-before-export.ignored").read_bytes()
     assert set((private / "1" / "sessions").iterdir()).pop().name == set((private / "3" / "sessions").iterdir()).pop().name
     assert resume(task, expected=1)["state"] == "SUCCEEDED"
     assert len(server.posts) == before + 2
@@ -463,6 +496,34 @@ def quota_resume(work, server, env, bridge, image, config, queue, auth, base, ru
     until_eligible(edited)
     assert resume(edited, expected=1)["state"] == "PAUSED_RECOVERY"
     assert status(edited)["quota"]["probeCount"] == 0
+
+    raced, _ = suspend("edited-reactions")
+    note = server.routes[REPO + "/issues/7/comments"][0]
+    server.edit_during_reactions = (REPO + "/issues/comments/" + str(note["id"]) + "/reactions", 1)
+    until_eligible(raced)
+    assert resume(raced, expected=1)["state"] == "PAUSED_RECOVERY"
+    assert server.edit_during_reactions is None and status(raced)["quota"]["probeCount"] == 0
+    assert len(server.posts) == before + 2
+
+    changed_before_publish, _ = suspend("edited-publication")
+    until_eligible(changed_before_publish)
+    assert resume(changed_before_publish)["state"] == "WAITING_QUOTA"
+    note = server.routes[REPO + "/issues/7/comments"][0]
+    server.edit_during_reactions = (REPO + "/issues/comments/" + str(note["id"]) + "/reactions", 2)
+    until_eligible(changed_before_publish)
+    assert resume(changed_before_publish, expected=1)["state"] == "PAUSED_RECOVERY"
+    assert server.edit_during_reactions is None
+    call("github", "reconcile", config, queue, changed_before_publish, expected=1)
+    assert not git(f"--git-dir={server.remote}", "for-each-ref", "refs/heads/pi-bridge/task-" + changed_before_publish)
+    assert len(server.posts) == before + 2
+
+    switched, _ = suspend("switched")
+    auth.write_text(credentials("different-synthetic-account"))
+    until_eligible(switched)
+    assert resume(switched, expected=1)["state"] == "PAUSED_RECOVERY"
+    assert status(switched)["quota"]["probeCount"] == 0
+    assert len(server.posts) == before + 2
+    auth.write_text(creds)
 
     if synthetic:
         # The Maven fixture covers the bridge's resume/publication path. The native Docker

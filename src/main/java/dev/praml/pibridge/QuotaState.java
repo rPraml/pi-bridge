@@ -137,9 +137,13 @@ final class QuotaState {
             throw new SQLException("invalid quota settlement generation or checkpoint");
         }
         long providerRetry = result == null ? 0 : result.providerRetryAt;
-        // A lost holder, or an inconclusive probe, never gives the group immediate permission to send.
+        var evidence = result == null ? null : result.diagnostics;
+        boolean confirmedQuota = evidence != null && "QUOTA_EXHAUSTED".equals(evidence
+                .path("providerFailure")
+                .stringValue(null)) && evidence.path("providerStatus").intValue(0) == 429;
+        // Cancellation does not erase confirmed provider evidence or its shared cooldown.
         boolean failedProbe = saved.probes > 0 && state != TaskQueue.State.SUCCEEDED;
-        long delay = waiting || state == PAUSED_RECOVERY || failedProbe ? Math.max(now + CADENCE, providerRetry) : 0;
+        long delay = waiting || state == PAUSED_RECOVERY || failedProbe || confirmedQuota ? Math.max(now + CADENCE, providerRetry) : 0;
         try (var stmt = sql(connection, """
                 UPDATE quota_group SET holder = NULL, eligible = max(eligible, CAST(? AS INTEGER)) WHERE name = ? AND holder = ?
                 """, Long.toString(delay), saved.plan.group, id.toString())) {
@@ -201,7 +205,14 @@ final class QuotaState {
                 doc.put("latestAccountingUncertain", reported != saved.generation);
                 if (diagnostics != null) {
                     var execution = JSON.readTree(diagnostics);
-                    if (!"reserved".equals(execution.path("requestConfidence").stringValue(null))) {
+                    var counts = execution.path("observed");
+                    long requests = counts.path("requests").longValue(-1);
+                    long completed = counts.path("completed").longValue(-1);
+                    long usage = counts.path("usageSamples").longValue(-1);
+                    long rejected = counts.path("quotaRejections").longValue(-1);
+                    if (!"reserved".equals(execution
+                            .path("requestConfidence")
+                            .stringValue(null)) || requests < 0 || requests != completed || usage + rejected != completed) {
                         doc.put("latestAccountingUncertain", true);
                     }
                     doc.set("execution", execution);

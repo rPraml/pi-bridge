@@ -182,18 +182,34 @@ final class GithubIntake {
             for (var entry : evidence) {
                 var original = entry.revision();
                 var latest = api.get(repo.path + original.source().path());
-                if (id(latest, "id") != original.source().id() || thread(repo, original
-                        .source()
-                        .kind(), latest) != thread || !original.equals(revision(original.source(), thread, auth, latest)) || !entry
+                if (!sameRevision(repo, thread, auth, original, latest) || !entry
                         .approval()
                         .equals(approval(repo, auth, baseline, original, latest))) {
                     return false;
                 }
             }
+            // Re-read after the approval calls, just as on initial dispatch.
+            for (var entry : evidence) {
+                var original = entry.revision();
+                if (!sameRevision(repo, thread, auth, original, api.get(repo.path + original.source().path()))) {
+                    return false;
+                }
+            }
+            var latestIssue = api.get(repo.path + "/issues/" + thread);
+            boolean sameThread = integer(latestIssue, "number") == thread && isPull(latestIssue) == isPull(issue);
+            if (!sameThread || !"open".equals(text(latestIssue, "state"))) {
+                return false;
+            }
             verifyObserver(auth);
             verifyRepository(repo);
             return true;
         });
+    }
+
+    private boolean sameRevision(Repository repo, int thread, Authorization auth, Revision original, JsonNode latest) throws IOException {
+        var source = original.source();
+        boolean sameSource = id(latest, "id") == source.id() && thread(repo, source.kind(), latest) == thread;
+        return sameSource && original.equals(revision(source, thread, auth, latest));
     }
 
     private void verifyRepository(Repository repo) throws IOException, InterruptedException {

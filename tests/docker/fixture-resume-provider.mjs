@@ -23,17 +23,19 @@ const fixtureFetch = async (url, opts) => {
     const bytes = Buffer.from(await new Response(opts.body).arrayBuffer());
     const body = JSON.parse(opts.headers.get('content-encoding') === 'zstd' ? zstdDecompressSync(bytes) : bytes);
     const context = JSON.stringify(body.input);
-    assert.equal((context.match(/quota fixture (?:ordinary|edited|crash|cancel|limit|lost|moved|revoked|interrupted)/g) || []).length, 1);
+    assert.equal((context.match(/quota fixture (?:ordinary|edited|crash|cancel|limit|lost|moved|revoked|interrupted|switched)/g) || []).length, 1);
     const turn = budget.state.requests;
     if (turn === 1) {
         return tool('first', `printf 'first\\n' >> effects; printf 'ignored\\n' > progress.ignored; printf 'untracked\\n' > scratch.txt; \
             printf 'committed\\n' > committed.txt; git add committed.txt; git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m checkpoint; \
-            printf 'staged\\n' > index.txt; git add index.txt; printf 'working\\n' > index.txt`);
+            printf 'staged\\n' > index.txt; git add index.txt; printf 'working\\n' > index.txt; \
+            printf 'staged\\n' > tracked.ignored; git add -f tracked.ignored; printf 'working\\n' > tracked.ignored`);
     }
     assert.equal(readFileSync('progress.ignored', 'utf8'), 'ignored\n');
     assert.equal(readFileSync('scratch.txt', 'utf8'), 'untracked\n');
     assert.equal(readFileSync('index.txt', 'utf8'), 'working\n');
     assert.equal(git('show', ':index.txt'), 'staged');
+    assert.equal(git('show', ':tracked.ignored'), 'staged');
     assert.equal(git('show', 'HEAD:committed.txt'), 'committed');
     assert.match(context, /call_first/);
     assert.equal(context.includes('Continue the same approved assignment'), turn >= 3);
@@ -54,6 +56,7 @@ const fixtureFetch = async (url, opts) => {
     }
     assert.equal(turn, 5);
     assert.equal(readFileSync('effects', 'utf8'), 'first\nsecond\n');
+    writeFileSync('index-before-export.ignored', readFileSync('.git/index'));
     const item = {type: 'message', id: 'msg_final', status: 'completed', role: 'assistant',
         content: [{type: 'output_text', text: 'Fixture complete.', annotations: []}]};
     return sse({type: 'response.output_item.added', output_index: 0, item: {...item, content: []}},

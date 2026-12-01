@@ -31,6 +31,7 @@ public final class PiBridge {
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar github resume config.yaml /absolute/queue-dir task-id
                        base-commit image [seconds] '["test-command","argument"]'
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar github reconcile config.yaml /absolute/queue-dir task-id
+            GitHub resume inspects state unless PI_BRIDGE_QUOTA_RESUME=owner-confirmed (see GITHUB.md).
             Queue commands use SQLite JNI; use --enable-native-access=ALL-UNNAMED before -jar.""";
 
     private PiBridge() {

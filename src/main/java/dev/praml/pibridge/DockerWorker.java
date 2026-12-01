@@ -10,6 +10,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -17,6 +18,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 
 import static dev.praml.pibridge.RpcFailure.Kind.CANCELLED;
@@ -69,6 +71,7 @@ final class DockerWorker {
     private String scope = "";
     private String imageId = "";
     private String user = "";
+    private @Nullable String resumeAccount;
 
     private DockerWorker(Path executable,
             Path socket,
@@ -183,7 +186,8 @@ final class DockerWorker {
         }
         scope = Objects.requireNonNull(queue.dockerScope(new TaskQueue.DockerEndpoint(engine[0], socket.toString()))).toString();
         sweep();
-        // Clean up even if a subsequent launch prerequisite changed since the crash.
+        // Recovery is safe after the sweep, even if a launch prerequisite changed since the crash.
+        queue.recover();
         var limits = List.of("memory", "swap", "CPU quota", "PID");
         for (int i = 0; i < limits.size(); i++) {
             if (!"true".equals(engine[i + 1])) {
@@ -246,9 +250,33 @@ final class DockerWorker {
         return model.substring("openai-codex/".length());
     }
 
-    String resumeFingerprint() {
+    String resumeFingerprint() throws Failure {
         String guards = codingBudget().limits() + "\n" + codingBudget().verification();
-        return GithubStore.hash(String.join("\n", imageId, resumableModel(), network, guards));
+        String account = codexAccount();
+        resumeAccount = account;
+        return GithubStore.hash(String.join("\n", imageId, resumableModel(), network, guards, account));
+    }
+
+    private String codexAccount() throws Failure {
+        // Match the account claim used by Pi 1.7.0's Codex transport. This is a local
+        // configuration binding, not JWT authentication; only the provider validates the credential.
+        try (var in = Files.newInputStream(auth, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            var bytes = in.readNBytes(CONTROL_LIMIT + 1);
+            if (bytes.length <= CONTROL_LIMIT) {
+                var credential = PiRpc.JSON.readTree(bytes).path("openai-codex");
+                var parts = credential.path("access").stringValue("").split("\\.", -1);
+                if ("oauth".equals(credential.path("type").stringValue(null)) && parts.length == 3) {
+                    var claims = PiRpc.JSON.readTree(Base64.getDecoder().decode(parts[1]));
+                    String account = claims.path("https://api.openai.com/auth").path("chatgpt_account_id").stringValue("");
+                    if (account.matches("[A-Za-z0-9_-]{1,128}")) {
+                        return account;
+                    }
+                }
+            }
+        } catch (IOException | JacksonException | IllegalArgumentException | SecurityException ignored) {
+            // Do not echo file contents, paths or parse errors.
+        }
+        throw new Failure("quota resumption requires a readable Codex OAuth account binding");
     }
 
     String scope() {
@@ -261,6 +289,9 @@ final class DockerWorker {
 
     JsonNode run(TaskQueue.Claim claim, String prompt, @Nullable Checkout checkout) throws IOException, RpcFailure {
         verifyCredentials();
+        if (checkout != null && checkout.resume() != null && !codexAccount().equals(resumeAccount)) {
+            throw new Failure("Codex account changed after quota authorization");
+        }
         if (Thread.currentThread().isInterrupted()) {
             throw new RpcFailure(CANCELLED);
         }

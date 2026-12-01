@@ -111,6 +111,39 @@ final class QuotaStateTest {
     }
 
     @Test
+    void cancellationPreservesConfirmedCooldownEvenOnTheFirstGeneration() throws Exception {
+        var running = Objects.requireNonNull(start("shared", START));
+        var retry = START.plus(Duration.ofMinutes(49));
+        assertEquals(CANCEL_REQUESTED, queue.cancel(running.id()).state());
+        var evidence = JSON.createObjectNode().put("providerFailure", "QUOTA_EXHAUSTED").put("providerStatus", 429);
+        var settlement = new QuotaState.Settlement(1, null, null, evidence, START.toEpochMilli(), retry.toEpochMilli());
+        assertTrue(queue.finish(running, TaskQueue.Outcome.paused("QUOTA", settlement), false));
+        assertEquals(CANCELLED, queue.status(running.id()).task().state());
+        assertNull(start("shared", retry.minusMillis(1)));
+        assertNotNull(start("shared", retry));
+    }
+
+    @Test
+    void incompleteAccountingRemainsUncertainEvenWhenReservationsWereRecorded() throws Exception {
+        var running = Objects.requireNonNull(start("shared", START));
+        var diagnostics = JSON.createObjectNode().put("requestConfidence", "reserved");
+        diagnostics.putObject("observed").put("requests", 3).put("completed", 2).put("usageSamples", 1).put("quotaRejections", 1);
+        var settlement = new QuotaState.Settlement(1, null, null, diagnostics, START.toEpochMilli(), 0);
+        assertTrue(queue.finish(running, TaskQueue.Outcome.paused("UNKNOWN", settlement), false));
+        assertTrue(info(running.id(), START).path("latestAccountingUncertain").booleanValue());
+    }
+
+    @Test
+    void gracefulStopAfterPublicationFenceRequiresReconciliation() throws Exception {
+        var running = Objects.requireNonNull(start("shared", START));
+        assertTrue(queue.beginPublication(running, publication()));
+        assertTrue(queue.finish(running, TaskQueue.Outcome.failure("GITHUB_PUSH_INTERRUPTED", false), true));
+        assertEquals(INTERRUPTED, queue.status(running.id()).task().state());
+        assertEquals(publication(), queue.publication(running.id()));
+        assertNull(probe(running.id(), START.plusSeconds(90_000)));
+    }
+
+    @Test
     void publicationIntentIsNeverReopenedEvenWhenResultWasLost() throws Exception {
         var initial = Objects.requireNonNull(start("shared", START));
         exhaust(initial, 1, START, START);

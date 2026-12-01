@@ -52,7 +52,7 @@ final class GithubDispatch {
         this.clock = clock;
     }
 
-    String fingerprint(String policy) {
+    String fingerprint(String policy) throws DockerWorker.Failure {
         var selected = Objects.requireNonNull(target);
         return GithubStore.hash(JSON
                 .createArrayNode()

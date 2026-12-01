@@ -557,8 +557,11 @@ final class TaskQueue {
                 QuotaState.settle(connection, claim.id, State.CANCELLED, outcome.quota, Instant.now());
                 return true;
             }
-            boolean resumable = QuotaState.exists(connection, claim.id);
-            State state = stopping ? resumable ? State.PAUSED_RECOVERY : State.INTERRUPTED : outcome.state;
+            State state = outcome.state;
+            if (stopping) {
+                boolean recoverable = QuotaState.exists(connection, claim.id) && publication(connection, claim.id) == null;
+                state = recoverable ? State.PAUSED_RECOVERY : State.INTERRUPTED;
+            }
             String reason = (stopping ? "WORKER_STOPPED" : outcome.reason) + cleanup;
             if (!transition(connection, claim.id, State.RUNNING, claim.owner, state, null, stopping ? null : outcome.result, reason)) {
                 return false;

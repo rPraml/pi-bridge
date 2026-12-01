@@ -48,8 +48,11 @@ case "${1:-}" in
         timeout -k 1s 2s sh -eu -c '
             temp=$(mktemp /tmp/pi-bridge-patch.XXXXXX)
             index=$(mktemp -d /tmp/pi-bridge-index.XXXXXX)/index
+            original=$(git rev-parse --git-path index)
+            if [ -f "$original" ]; then
+                cp -- "$original" "$index"
+            fi
             export GIT_INDEX_FILE="$index"
-            git -c core.hooksPath=/dev/null read-tree "$1"
             git -c core.hooksPath=/dev/null add -A -- . >&2
             git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --binary --full-index \
                 --cached "$1" -- > "$temp"
