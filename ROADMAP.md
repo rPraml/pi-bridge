@@ -9,4 +9,4 @@
 - 0.0.7: ChatGPT integration via secured Cloudflare ingress.
 - 0.1.0: controlled implementation/review loops.
 
-No release dates promised. Keep scope small; first real pilot is Sortghost after security gates. Each milestone requires tests and owner review. No automatic release.
+No release dates promised. Keep scope small. The [Baseline pilot](docs/supervised-dispatch-pilot.md) was the first live supervised dispatch; each new target must clear its own security gates. Each milestone requires tests and owner review. No automatic release.
