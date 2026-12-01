@@ -47,10 +47,10 @@ final class LocalWorker {
             var queue = new TaskQueue(database);
             if (docker == null) {
                 queue.dockerScope(null);
+                queue.recover();
             } else {
                 docker.prepare(queue);
             }
-            queue.recover();
             boolean graceful = false;
             try {
                 while (true) {
@@ -105,10 +105,10 @@ final class LocalWorker {
             var queue = new TaskQueue(database);
             if (docker == null) {
                 queue.dockerScope(null);
+                queue.recover();
             } else {
                 docker.prepare(queue);
             }
-            queue.recover();
             var claim = gate.claim(queue, owner);
             if (claim == null) {
                 return null;

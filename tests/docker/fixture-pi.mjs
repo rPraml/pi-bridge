@@ -187,7 +187,7 @@ async function exerciseTransport(budget, providerQuota = false) {
         }).result();
         const expected = providerQuota || i === 0 || i >= 3 ? "error" : "stop";
         assert.equal(response.stopReason, expected, response.errorMessage);
-        if (!providerQuota && i === 0) assert.match(response.errorMessage, /synthetic misdirected request/);
+        if (!providerQuota && i === 0) assert.equal(response.errorMessage, 'pi-bridge: PROVIDER_ERROR');
     }
     assert.equal(sends, providerQuota ? 1 : 3);
     if (providerQuota) {
@@ -198,6 +198,10 @@ async function exerciseTransport(budget, providerQuota = false) {
     }
 }
 
+if (process.argv.includes('--session-dir')) {
+    await import('/opt/pi-bridge/fixture-resume-provider.mjs');
+    await import('/usr/local/bin/real-budget-pi');
+} else {
 let ignoreStats = false;
 for await (const line of createInterface({ input: process.stdin })) {
     const { id, type, message } = JSON.parse(line);
@@ -292,4 +296,5 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     emit({ type: "message_end", message: {role: "assistant", stopReason, content} });
     emit({ type: "agent_settled", aborted: false });
+}
 }

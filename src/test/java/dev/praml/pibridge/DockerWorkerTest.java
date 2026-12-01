@@ -255,6 +255,23 @@ class DockerWorkerTest {
     }
 
     @Test
+    void recoversAbandonedClaimAfterOrphanRemovalEvenWhenImageInspectionFails() throws Exception {
+        var dockerWorker = worker();
+        dockerWorker.prepare(queue);
+        var claim = queue.transaction(true, connection -> {
+            var task = TaskQueue.claimGithub(connection, "abandoned", "original");
+            QuotaState.start(connection, task.id(), new QuotaState.Plan("/fixture", "group", "fixture/repo", 7, "digest", "pinned"));
+            return task;
+        });
+        Files.writeString(temp.resolve("containers"), ID);
+        Files.createFile(temp.resolve("failImage"));
+        assertTrue(failureMessage(() -> worker().prepare(queue)).contains("Docker image inspect"));
+        assertFalse(Files.exists(temp.resolve("containers")));
+        assertEquals(TaskQueue.State.PAUSED_RECOVERY, queue.status(claim.id()).task().state());
+        assertFalse(Files.readString(temp.resolve("calls")).contains("create --name"));
+    }
+
+    @Test
     void reportsControlFailuresWithoutForwardingDockerOutput() throws Exception {
         var missing = DockerWorker.configure("worker:test", env, "5", temp.resolve("synthetic-path"));
         var missingMessage = failureMessage(() -> missing.prepare(queue));

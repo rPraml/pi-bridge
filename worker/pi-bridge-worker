@@ -7,10 +7,16 @@ case "${1:-}" in
         commit=$2
         shift 2
         # Open no repository-controlled hooks, helpers or submodules. Only stdout from Pi is RPC.
-        git -c core.hooksPath=/dev/null clone --no-checkout --no-tags --depth=1 \
-            file:///dispatch-source /workspace >&2
-        git -c core.hooksPath=/dev/null checkout --detach "$commit" >&2
-        test "$(git rev-parse HEAD)" = "$commit"
+        if [ -z "${PI_BRIDGE_PREVIOUS_BUDGET:-}" ]; then
+            git -c core.hooksPath=/dev/null clone --no-checkout --no-tags --depth=1 \
+                file:///dispatch-source /workspace >&2
+            git -c core.hooksPath=/dev/null checkout --detach "$commit" >&2
+            test "$(git rev-parse HEAD)" = "$commit"
+        else
+            # The sealed checkout may have staged or committed changes since the base.
+            test "${PI_BRIDGE_DURABLE_SESSION:-}" = 1
+            test -d /workspace/.git
+        fi
         # The seed belongs to the reviewed read-only image, never a repository or host bind.
         # Maven can write artifacts, lock files and metadata only to this container's tmpfs.
         if [ -d /opt/pi-bridge/maven-seed ]; then
@@ -30,8 +36,23 @@ case "${1:-}" in
         test -n "${PI_BRIDGE_CODING_LIMITS:-}"
         PI_BRIDGE_BASE_COMMIT="$commit" NODE_OPTIONS=--import=/opt/pi-bridge/budget-runtime.mjs \
             node /usr/local/bin/pi-bridge-budget-pi "$@" || result=$?
+        # No patch is needed to seal quota waiting. It must not be surfaced for publication.
+        if [ "${PI_BRIDGE_DURABLE_SESSION:-}" = 1 ] && grep -q '"providerFailure":"QUOTA_EXHAUSTED"' /dispatch-budget; then
+            # Docker --init is PID 1; any remaining process other than this
+            # shell makes the filesystem boundary ambiguous. Do not seal it.
+            for process in /proc/[0-9]*; do
+                case "$process" in /proc/1|"/proc/$$") ;; *) [ ! -d "$process" ] || exit 1 ;; esac
+            done
+            exit "$result"
+        fi
         timeout -k 1s 2s sh -eu -c '
             temp=$(mktemp /tmp/pi-bridge-patch.XXXXXX)
+            index=$(mktemp -d /tmp/pi-bridge-index.XXXXXX)/index
+            original=$(git rev-parse --git-path index)
+            if [ -f "$original" ]; then
+                cp -- "$original" "$index"
+            fi
+            export GIT_INDEX_FILE="$index"
             git -c core.hooksPath=/dev/null add -A -- . >&2
             git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --binary --full-index \
                 --cached "$1" -- > "$temp"

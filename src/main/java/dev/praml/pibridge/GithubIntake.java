@@ -162,6 +162,56 @@ final class GithubIntake {
         return batch;
     }
 
+    boolean revalidate(Repository repo,
+            int thread,
+            java.util.UUID task,
+            String digest) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
+        return api.within(SCAN_LIMIT, () -> {
+            var evidence = store.consumed(task, repo.id, thread);
+            var baseline = store.baseline(repo.id);
+            if (baseline == null || evidence.isEmpty() || !digest.equals(GithubStore.Batch
+                    .of(repo.id, thread, evidence.stream().map(Approved::revision).toList())
+                    .digest())) {
+                return false;
+            }
+            var auth = authorization(repo);
+            var issue = api.get(repo.path + "/issues/" + thread);
+            if (integer(issue, "number") != thread || !"open".equals(text(issue, "state"))) {
+                return false;
+            }
+            for (var entry : evidence) {
+                var original = entry.revision();
+                var latest = api.get(repo.path + original.source().path());
+                if (!sameRevision(repo, thread, auth, original, latest) || !entry
+                        .approval()
+                        .equals(approval(repo, auth, baseline, original, latest))) {
+                    return false;
+                }
+            }
+            // Re-read after the approval calls, just as on initial dispatch.
+            for (var entry : evidence) {
+                var original = entry.revision();
+                if (!sameRevision(repo, thread, auth, original, api.get(repo.path + original.source().path()))) {
+                    return false;
+                }
+            }
+            var latestIssue = api.get(repo.path + "/issues/" + thread);
+            boolean sameThread = integer(latestIssue, "number") == thread && isPull(latestIssue) == isPull(issue);
+            if (!sameThread || !"open".equals(text(latestIssue, "state"))) {
+                return false;
+            }
+            verifyObserver(auth);
+            verifyRepository(repo);
+            return true;
+        });
+    }
+
+    private boolean sameRevision(Repository repo, int thread, Authorization auth, Revision original, JsonNode latest) throws IOException {
+        var source = original.source();
+        boolean sameSource = id(latest, "id") == source.id() && thread(repo, source.kind(), latest) == thread;
+        return sameSource && original.equals(revision(source, thread, auth, latest));
+    }
+
     private void verifyRepository(Repository repo) throws IOException, InterruptedException {
         var current = api.get(repo.path);
         if (id(current, "id") != repo.id || !repo.path.equals("/repos/" + text(current, "full_name"))) {

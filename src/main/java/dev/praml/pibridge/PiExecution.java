@@ -61,10 +61,40 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
         return exchange(builder, timeout, message, false);
     }
 
+    record Session(String id, @Nullable String file, String model) {
+        String check(PiRpc rpc) throws RpcFailure {
+            var state = rpc.await(rpc.request(PiRpc.Command.STATE, null));
+            String actual = state.path("sessionFile").stringValue("");
+            boolean sameId = id.equals(state.path("sessionId").stringValue(null));
+            boolean sameFile = file == null || file.equals(actual);
+            boolean scoped = actual.matches("/dispatch-sessions/[A-Za-z0-9][A-Za-z0-9._-]{0,199}\\.jsonl");
+            var selected = state.path("model");
+            boolean expectedTransport = "openai-codex".equals(selected.path("provider").stringValue(null)) // pinned
+                    && "openai-codex-responses".equals(selected.path("api").stringValue(null));
+            boolean pinned = expectedTransport && model.equals(selected.path("id").stringValue(null)) // identity
+                    && "low".equals(state.path("thinkingLevel").stringValue(null));
+            boolean idle = !state.path("isStreaming").booleanValue(true) && !state.path("isCompacting").booleanValue(true) // idle
+                    && state.path("pendingMessageCount").intValue(-1) == 0;
+            if (!sameId || !sameFile || !scoped || !pinned || !idle) {
+                throw new RpcFailure(PROTOCOL);
+            }
+            return actual;
+        }
+    }
+
     static JsonNode exchange(ProcessBuilder builder, Duration timeout, @Nullable String message, boolean dispatch) throws RpcFailure {
+        return exchange(builder, timeout, message, dispatch, null);
+    }
+
+    static JsonNode exchange(ProcessBuilder builder,
+            Duration timeout,
+            @Nullable String message,
+            boolean dispatch,
+            @Nullable Session session) throws RpcFailure {
         checkInterrupted();
         try (var rpc = new PiRpc(builder, timeout)) {
             ObjectNode usage = dispatch ? JSON.createObjectNode() : null;
+            String sessionFile = session == null ? null : session.check(rpc);
             try {
                 checkInterrupted();
                 ObjectNode result = message == null ? state(rpc) : prompt(rpc, message, usage);
@@ -80,6 +110,7 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
                     if (e.kind == RUN_FAILED) {
                         try {
                             rpc.finish(Duration.ofSeconds(4));
+                            e.settledSessionFile = sessionFile;
                         } catch (RpcFailure ignored) {
                             // The outer Docker lifetime still forces cleanup.
                         }

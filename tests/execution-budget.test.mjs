@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ExecutionBudget } from '../worker/execution-budget.mjs';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import { ExecutionBudget, readPreviousBudget } from '../worker/execution-budget.mjs';
 import { workspaceFingerprint } from '../worker/budget-runtime.mjs';
 
 const sample = {input: 120, output: 30, cacheRead: 1500, cacheWrite: 10, cost: {total: 0.003}};
 const model = {provider: 'fixture', id: 'test'};
+const epoch = 1_800_000_000_000;
+const terminal = {type: 'response.completed', response: {status: 'completed'}};
 const defaults = {activeMillis: 600_000, requests: 500, contextReserve: 16384, repeats: 8,
     uncachedTokens: 1e6, cachedTokens: 1e6, cost: 40, repairs: 10, compactions: 8};
 
@@ -19,7 +22,8 @@ function fixture(overrides = {}, previous) {
     let sends = 0;
     let id = 0;
     const budget = new ExecutionBudget({...defaults, ...overrides}, {
-        previous, clock: () => now, workspace: () => tree, persist: value => { saved = structuredClone(value); },
+        previous, clock: () => now, wallClock: () => epoch, workspace: () => tree,
+        persist: value => { saved = structuredClone(value); },
     });
     function send({summary = false, usage = sample, body = {turn: id++}, messages = []} = {}) {
         const ticket = budget.begin(undefined, summary);
@@ -28,7 +32,8 @@ function fixture(overrides = {}, previous) {
             // Mock transport: each actually entered attempt has already been charged.
             assert.equal(saved.requests, (previous?.requests ?? 0) + ++sends);
         } finally {
-            budget.finish(ticket, usage, usage !== null);
+            if (ticket.sent) budget.observeStreamEvent(ticket, terminal);
+            budget.finish(ticket, usage, usage !== null, {success: true});
         }
         return ticket;
     }
@@ -181,13 +186,13 @@ test('generic throttling and failures are not quota; confirmed quota ends the se
     function response(status, body) {
         const ticket = f.budget.begin(undefined, false);
         f.budget.reserve(ticket, undefined, model, {status, attempt: f.saved().requests}, {messages: []});
-        f.budget.observeHttpError(ticket, status, body);
+        f.budget.observeHttpError(ticket, status, JSON.parse(body).error);
         f.budget.finish(ticket, null, false);
     }
     response(429, '{"error":{"code":"rate_limit_exceeded","message":"usage_limit_reached"}}');
     assert.equal(f.saved().providerFailure, 'RATE_LIMITED');
     response(503, '{"error":{"type":"usage_limit_reached"}}');
-    assert.equal(f.saved().providerFailure, null);
+    assert.equal(f.saved().providerFailure, 'PROVIDER_ERROR');
     f.time(100);
     response(429, '{"error":{"type":"usage_limit_reached"}}');
     assert.equal(f.saved().providerFailure, 'QUOTA_EXHAUSTED');
@@ -199,6 +204,152 @@ test('generic throttling and failures are not quota; confirmed quota ends the se
     assert.equal(resumed.saved().activeMillis, 100);
     resumed.stop('REQUESTS');
     assert.equal(resumed.saved().requests, 3);
+});
+
+function reserve(f, summary = false) {
+    const ticket = f.budget.begin(undefined, summary);
+    f.budget.reserve(ticket, undefined, model, {attempt: f.saved().requests}, {messages: []});
+    return ticket;
+}
+
+function previousLedger() {
+    const f = fixture();
+    f.time(1000);
+    f.send();
+    f.send({summary: true, usage: null});
+    const ticket = reserve(f);
+    f.budget.observeHttpError(ticket, 429, {type: 'usage_limit_reached'});
+    f.budget.finish(ticket, null, false);
+    return {version: 1, ...f.saved()};
+}
+
+test('provider evidence is typed, bounded and never stores arbitrary provider text', async () => {
+    for (const [status, error, failure, code] of [
+        [429, {code: 'rate_limit_exceeded'}, 'RATE_LIMITED', 'rate_limit_exceeded'],
+        [429, {type: 'usage_limit_reached'}, 'QUOTA_EXHAUSTED', 'usage_limit_reached'],
+        [429, {message: 'usage_limit_reached'}, 'AMBIGUOUS_RATE_LIMIT', null],
+        [429, {code: 'do-not-persist'}, 'AMBIGUOUS_RATE_LIMIT', null],
+        [429, {code: 'insufficient_quota'}, 'AMBIGUOUS_RATE_LIMIT', 'insufficient_quota'],
+        [429, {type: 'usage_limit_reached', code: 'rate_limit_exceeded'}, 'AMBIGUOUS_RATE_LIMIT', null],
+        [429, {type: 'usage_not_included'}, 'AUTH_OR_ENTITLEMENT', 'usage_not_included'],
+        [401, {type: 'usage_limit_reached'}, 'AUTH_OR_ENTITLEMENT', 'usage_limit_reached'],
+        [403, {}, 'AUTH_OR_ENTITLEMENT', null],
+        [402, {}, 'BILLING_CONFIGURATION', null],
+        [429, {code: 'billing_hard_limit_reached'}, 'BILLING_CONFIGURATION', 'billing_hard_limit_reached'],
+        [404, {code: 'model_not_found'}, 'PROVIDER_ERROR', 'model_not_found'],
+        [503, {type: 'usage_limit_reached'}, 'PROVIDER_ERROR', 'usage_limit_reached'],
+        [429, 'malformed do-not-persist', 'AMBIGUOUS_RATE_LIMIT', null],
+        [429, {type: 'usage_limit_reached', padding: 'x'.repeat(8192)}, 'AMBIGUOUS_RATE_LIMIT', null],
+    ]) {
+        const f = fixture();
+        const ticket = reserve(f);
+        const body = typeof error === 'string' ? error : JSON.stringify({error: {message: 'do-not-persist', ...error}});
+        await f.budget.observeHttpResponse(ticket, new Response(body, {status}));
+        f.budget.finish(ticket, null, false);
+        assert.equal(f.saved().providerFailure, failure);
+        assert.equal(f.saved().providerStatus, status);
+        assert.equal(f.saved().providerCode, code);
+        assert.equal(f.saved().providerAttemptKind, 'PRIMARY');
+        assert.equal(f.saved().providerRetryAtMillis, null);
+        assert(!JSON.stringify(f.saved()).includes('do-not-persist'));
+        assert(!f.budget.failureMessage().includes('do-not-persist'));
+    }
+});
+
+test('retry deadlines use the longest valid future reset or header without retaining raw metadata', () => {
+    for (const [reset, headers, delta] of [
+        [{resets_at: epoch / 1000 + 240}, {'retry-after': '90', 'retry-after-ms': '100000'}, 240_000],
+        [{resets_in_seconds: 110}, {'retry-after': '90', 'retry-after-ms': '150000'}, 150_000],
+        [{resets_at: epoch / 1000 + 20}, {'retry-after': '90', 'retry-after-ms': '10'}, 90_000],
+        [{}, {'retry-after': new Date(epoch + 120_000).toUTCString()}, 120_000],
+        [{resets_at: epoch / 1000 - 20}, {'retry-after': '2027-01-17', 'retry-after-ms': '1e8'}, null],
+        [{resets_at: Number.MAX_SAFE_INTEGER, resets_in_seconds: Number.MAX_SAFE_INTEGER},
+            {'retry-after': '9999999999999999', 'retry-after-ms': '-1'}, null],
+        [{resets_at: String(epoch / 1000 + 120)}, {'retry-after': '0.5'}, null],
+    ]) {
+        const f = fixture();
+        const ticket = reserve(f, true);
+        f.budget.observeHttpError(ticket, 429, {type: 'usage_limit_reached', ...reset}, new Headers(headers));
+        f.budget.finish(ticket, null, false);
+        assert.equal(f.saved().providerAttemptKind, 'COMPACTION');
+        assert.equal(f.saved().providerRetryAtMillis, delta === null ? null : epoch + delta);
+        assert.throws(() => reserve(f));
+        assert(!f.budget.allowsLocalWork());
+        assert.equal(f.saved().compactions, 1);
+    }
+});
+
+test('raw v1 handoff carries the balance, starts gated and clears stale evidence', () => {
+    const ledger = previousLedger();
+    for (const raw of ['', 'null', JSON.stringify({...ledger, version: 2}),
+        JSON.stringify({...ledger, requests: 1}), JSON.stringify({...ledger, input: -1}),
+        JSON.stringify({...ledger, cost: '0.003'}), JSON.stringify({...ledger, other: 'x'.repeat(4096)})]) {
+        assert.throws(() => readPreviousBudget(raw), /Invalid previous coding budget/);
+    }
+    assert.equal(readPreviousBudget(undefined), undefined);
+    const previous = readPreviousBudget(JSON.stringify({...ledger, extra: 'do-not-persist', providerRetryAtMillis: epoch}));
+    const f = fixture({}, previous);
+    assert.equal(f.saved().providerRetryAtMillis, null);
+    assert(!JSON.stringify(f.saved()).includes('do-not-persist'));
+    assert(!f.budget.allowsLocalWork());
+    f.time(500);
+    const ticket = reserve(f);
+    assert.equal(f.saved().requests, 4);
+    assert.equal(f.saved().compactions, 1);
+    assert.equal(f.saved().activeMillis, 1500);
+    f.budget.observeStreamEvent(ticket, terminal);
+    assert(!f.budget.allowsLocalWork(), 'terminal event is not sufficient until the parser and accounting settle');
+    f.budget.finish(ticket, sample, true, {success: true});
+    assert(f.budget.allowsLocalWork());
+    assert.equal(f.saved().usageSamples, 2);
+    assert.equal(f.saved().costSamples, 2);
+    assert.equal(f.saved().cost, 0.006);
+    assert.equal(f.saved().cacheRead, 3000);
+    assert.equal(f.saved().input, 240);
+    f.budget.finish(reserve(f, true), null, false, {success: true});
+    assert.equal(f.saved().compactions, 2);
+    assert.equal(f.saved().requests, 5);
+});
+
+test('failed, interrupted and locally stopped probes cannot send again or unlock tools', () => {
+    const previous = readPreviousBudget(JSON.stringify(previousLedger()));
+    const summary = fixture({}, previous);
+    summary.stop('PROBE_NON_PRIMARY', () => reserve(summary, true));
+    for (const [event, options, failure] of [
+        [{type: 'response.failed', response: {error: {code: 'usage_limit_reached'}}}, {}, 'QUOTA_EXHAUSTED'],
+        [{type: 'error', code: 'rate_limit_exceeded'}, {}, 'RATE_LIMITED'],
+        [null, {}, 'PROVIDER_ERROR'],
+        [null, {interrupted: true}, 'INTERRUPTED'],
+        [{type: 'response.incomplete', response: {status: 'completed'}}, {success: true}, null],
+        [{type: 'response.completed', response: {}}, {success: true}, null],
+    ]) {
+        const f = fixture({}, previous);
+        const ticket = reserve(f);
+        if (event) f.budget.observeStreamEvent(ticket, event);
+        const finish = () => f.budget.finish(ticket, null, false, options);
+        if (options.success) f.stop('PROBE_INCOMPLETE', finish);
+        else finish();
+        assert.equal(f.saved().providerFailure, failure);
+        assert.equal(f.saved().completed, previous.completed + 1);
+        assert.throws(() => reserve(f));
+        assert(!f.budget.allowsLocalWork());
+    }
+    const oversized = fixture({}, previous);
+    const large = reserve(oversized);
+    oversized.budget.observeProbeBytes(large, 1024 * 1024);
+    oversized.stop('PROBE_OUTPUT', () => oversized.budget.observeProbeBytes(large, 1));
+    oversized.budget.finish(large, null, false);
+    assert.equal(oversized.saved().providerFailure, null);
+    assert(!oversized.budget.allowsLocalWork());
+    const late = fixture({}, previous);
+    const slow = reserve(late);
+    late.budget.observeStreamEvent(slow, terminal);
+    late.time(30_000);
+    late.stop('PROBE_TIME', () => late.budget.finish(slow, null, false, {success: true}));
+    assert(!late.budget.allowsLocalWork());
+    const exhausted = fixture({uncachedTokens: 200}, previous);
+    exhausted.stop('UNCACHED_TOKENS', () => exhausted.send());
+    assert(!exhausted.budget.allowsLocalWork());
 });
 
 test('replayed results and partial-success batches do not consume the failed repair budget', () => {
@@ -238,6 +389,89 @@ test('staged and committed edits still appear in the pinned workspace fingerprin
         assert.notEqual(fingerprint(), edited);
     } finally {
         rmSync(cwd, {force: true, recursive: true});
+    }
+});
+
+// Optional: point at an offline Pi 1.7.0 installation's node_modules directory.
+// This exercises the exact digest-checked production splices, not a copied parser.
+const pinnedModules = process.env.PI_BRIDGE_TEST_PI_MODULES;
+test('pinned production Codex transport admits only a completed probe (offline)', {skip: !pinnedModules}, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pibridge-budget-pinned-'));
+    const fetch = globalThis.fetch;
+    try {
+        const modules = join(dir, 'node_modules');
+        cpSync(pinnedModules, modules, {recursive: true, verbatimSymlinks: true});
+        const scope = join(modules, '@earendil-works');
+        const installer = fileURLToPath(new URL('../worker/install-budget-hook.mjs', import.meta.url));
+        execFileSync(process.execPath, [installer, scope, dir]);
+        const {stream} = await import(pathToFileURL(join(dir, 'pi-ai-dist/api/openai-codex-responses.js')));
+        const {AgentSession} = await import(pathToFileURL(join(scope, 'pi-coding-agent/dist/core/agent-session.js')));
+        globalThis.fetch = () => { throw new Error('test network is disabled'); };
+        const previous = readPreviousBudget(JSON.stringify(previousLedger()));
+        const sse = (...events) => new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''),
+            {headers: {'content-type': 'text/event-stream'}});
+        const messages = [{role: 'user', content: 'Synthetic continuation', timestamp: 0}];
+        const fixtureModel = {...model, provider: 'openai-codex', api: 'openai-codex-responses',
+            baseUrl: 'https://fixture.invalid', input: ['text'], contextWindow: 100_000, maxTokens: 512,
+            cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}};
+        const payload = Buffer.from(JSON.stringify({'https://api.openai.com/auth': {chatgpt_account_id: 'fixture'}}));
+        const apiKey = `e30.${payload.toString('base64url')}.fixture`;
+        const baseline = await stream(fixtureModel, {messages}, {apiKey, transport: 'sse', maxRetries: 0,
+            fetch: () => sse(terminal)}).result();
+        assert.equal(baseline.stopReason, 'stop', baseline.errorMessage);
+        for (const [response, expected, failure, stop] of [
+            [() => sse(terminal), 'stop', null, undefined],
+            [() => sse({type: 'response.completed', response: {}}), 'error', null, 'PROBE_INCOMPLETE'],
+            [() => sse({type: 'response.incomplete', response: {status: 'incomplete',
+                incomplete_details: {reason: 'max_output_tokens'}}}), 'error', null, 'PROBE_INCOMPLETE'],
+            [() => sse({type: 'response.created', response: {id: 'truncated'}}), 'error', 'PROVIDER_ERROR', undefined],
+            [() => sse({type: 'error', code: 'usage_limit_reached', message: 'do-not-persist'}), 'error', 'QUOTA_EXHAUSTED', undefined],
+            [() => new Response('{"error":{"code":"usage_limit_reached","message":"do-not-persist"}}',
+                {status: 429, headers: {'retry-after': '1900'}}), 'error', 'QUOTA_EXHAUSTED', undefined],
+            [() => new Response('x'.repeat(1024 * 1024 + 1)), 'error', null, 'PROBE_OUTPUT'],
+            [f => { f.time(30_000); return sse(terminal); }, 'error', null, 'PROBE_TIME'],
+            [() => { throw new Error('do-not-persist'); }, 'error', 'PROVIDER_ERROR', undefined],
+        ]) {
+            const f = fixture({}, previous);
+            f.budget.primary = 'fixture-session';
+            f.budget.reported = new WeakSet();
+            globalThis.piBridgeBudget = f.budget;
+            const session = AgentSession.prototype;
+            assert.equal(await session._checkCompaction.call({}), false);
+            assert.equal(await session._runAutoCompaction.call({}), false);
+            await assert.rejects(() => session.compact.call({}), /compaction admission/);
+            await assert.rejects(() => session._beforeToolCall.call({}, {}), /tool admission/);
+            await assert.rejects(() => session.executeBash.call({}), /tool admission/);
+            let calls = 0;
+            const options = {apiKey, sessionId: f.budget.primary,
+                signal: new AbortController().signal, transport: 'sse', maxRetries: 99,
+                fetch: (_url, request) => {
+                    ++calls;
+                    assert.equal(f.saved().requests, previous.requests + 1);
+                    assert(!f.budget.allowsLocalWork());
+                    assert.equal(request.redirect, 'error');
+                    assert(!request.signal.aborted);
+                    return response(f);
+                }};
+            const output = await stream(fixtureModel, {messages}, options).result();
+            assert.equal(output.stopReason, expected, JSON.stringify({output, calls, ledger: f.saved()}));
+            assert.equal(f.saved().stop?.reason, stop);
+            assert.equal(f.saved().providerFailure, failure);
+            assert.equal(calls, 1);
+            assert(!JSON.stringify(output).includes('do-not-persist'));
+            if (expected === 'stop') {
+                assert(f.budget.allowsLocalWork());
+                assert.equal(await session._beforeToolCall.call({_extensionRunner: {hasHandlers: () => false}}, {}), undefined);
+            } else {
+                assert(!f.budget.allowsLocalWork());
+                assert.equal((await stream(fixtureModel, {messages}, options).result()).stopReason, 'error');
+                assert.equal(calls, 1);
+            }
+        }
+    } finally {
+        delete globalThis.piBridgeBudget;
+        globalThis.fetch = fetch;
+        rmSync(dir, {recursive: true, force: true});
     }
 });
 
