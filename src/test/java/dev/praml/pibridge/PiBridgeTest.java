@@ -104,8 +104,28 @@ class PiBridgeTest {
         assertEquals(new Result(0, "{\"isStreaming\":false}" + System.lineSeparator(), ""), result);
     }
 
+    @Test
+    void largeAssistantFitsInSmallHeapAndRetainsOnlyText() throws Exception {
+        String executable = launcher("large-assistant").toString();
+        var builder = new ProcessBuilder(javaBin(), "-Xmx24m", "-cp", classPath(), PiBridge.class.getName(), "prompt", executable, "12");
+        Process process = builder.start();
+        try {
+            try (var input = process.getOutputStream()) {
+                input.write("test".getBytes(StandardCharsets.UTF_8));
+            }
+            assertTrue(process.waitFor(13, TimeUnit.SECONDS));
+            assertEquals(0, process.exitValue(), new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8));
+            var output = JSON.readTree(process.getInputStream());
+            assertEquals(JSON.createArrayNode().add("first界").add("second\nline"), output.path("text"));
+        } finally {
+            process.destroyForcibly();
+        }
+    }
+
     @ParameterizedTest
     @CsvSource(textBlock = """
+            malformed-large-assistant, PROTOCOL, 1
+            projected-text-limit, RPC_PAYLOAD_LIMIT, 1
             provider-error, RUN_FAILED, 1
             aborted, RUN_FAILED, 1
             queued, PROTOCOL, 1

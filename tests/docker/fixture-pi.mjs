@@ -159,6 +159,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     } else {
         throw new Error("unknown fixture task");
     }
-    emit({ type: "message_end", message: {role: "assistant", stopReason: "stop", content: [{type: "text", text: "fixture-ok"}]} });
+    const content = [{type: "text", text: "fixture-ok"}];
+    if (message.includes('"text":"approved revision changed"')) {
+        content.unshift({type: "thinking", thinking: "SYNTHETIC_RPC_PRIVATE" + "x".repeat(320000)});
+    }
+    emit({ type: "message_end", message: {role: "assistant", stopReason: "stop", content} });
     emit({ type: "agent_settled", aborted: false });
 }

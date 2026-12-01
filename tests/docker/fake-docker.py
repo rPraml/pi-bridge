@@ -99,7 +99,10 @@ match args[0]:
                                                     "content": [{"type": "text", "text": "x" * 270000}]}})
             sys.stdin.read()
             sys.exit(0)
-        emit({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": []}})
+        content = [{"type": "text", "text": "fixture-ok"}]
+        if text == "approved revision changed":
+            content.insert(0, {"type": "thinking", "thinking": "SYNTHETIC_RPC_PRIVATE" + "x" * 320000})
+        emit({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": content}})
         emit({"type": "agent_settled", "aborted": False})
         stats = json.loads(sys.stdin.readline())
         assert stats["type"] == "get_session_stats"

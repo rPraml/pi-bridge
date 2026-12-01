@@ -164,22 +164,7 @@ record PiExecution(Path executable, @Nullable Path agentDir, Duration timeout) {
         if (!("stop".equals(reason) || "length".equals(reason))) {
             throw new RpcFailure(RUN_FAILED);
         }
-        var result = JSON.createObjectNode().put("status", "settled").put("stopReason", reason);
-        var text = result.putArray("text");
-        JsonNode content = assistant.path("content");
-        if (!content.isArray()) {
-            throw new RpcFailure(PROTOCOL);
-        }
-        for (JsonNode block : content) {
-            if ("text".equals(block.path("type").stringValue(null))) {
-                String value = block.path("text").stringValue(null);
-                if (value == null) {
-                    throw new RpcFailure(PROTOCOL);
-                }
-                text.add(value);
-            }
-        }
-        return result;
+        return JSON.createObjectNode().put("status", "settled").put("stopReason", reason).set("text", assistant.path("text"));
     }
 
     private static void sessionStats(PiRpc rpc, ObjectNode usage) throws RpcFailure {

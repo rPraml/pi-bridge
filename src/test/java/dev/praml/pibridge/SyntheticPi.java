@@ -76,12 +76,17 @@ public final class SyntheticPi {
                             .put("role", "assistant")
                             .put("stopReason", "provider-error".equals(mode) ? "error" : "stop")
                             .put("errorMessage", MARKER);
-                    String reply = "oversized-result".equals(mode) ? "界".repeat(45_000) : first.path("message").stringValue();
+                    String reply = "oversized-result".equals(mode) ? "界".repeat(43_685) : first.path("message").stringValue();
                     message.putArray("content").addObject().put("type", "text").put("text", reply);
                     emit(event.toString());
                     emit("{\"type\":\"agent_settled\",\"aborted\":" + "aborted".equals(mode) + "}");
                     // The caller must not miss a settlement emitted before the prompt response.
                     response(first, JSON.createObjectNode().put("disposition", "started"));
+                }
+                case "large-assistant", "malformed-large-assistant", "projected-text-limit" -> {
+                    response(first, JSON.createObjectNode().put("disposition", "started"));
+                    assistantFrame(mode);
+                    emit("{\"type\":\"agent_settled\",\"aborted\":false}");
                 }
                 case "handled", "queued", "unsettled" -> {
                     response(first, JSON.createObjectNode().put("disposition", "unsettled".equals(mode) ? "started" : mode));
@@ -170,6 +175,33 @@ public final class SyntheticPi {
             if ("shutdown-hang".equals(mode)) {
                 Thread.sleep(60_000);
             }
+        }
+    }
+
+    private static void assistantFrame(String mode) throws Exception {
+        if ("projected-text-limit".equals(mode)) {
+            String block = "{\"type\":\"text\",\"text\":\"" + "x".repeat(140 * 1024) + "\"}";
+            String head = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[";
+            emit(head + block + "," + block + "]}}");
+            return;
+        }
+        if ("large-assistant".equals(mode)) {
+            String start = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[";
+            String tool = "{\"type\":\"toolCall\",\"name\":\"write\",\"arguments\":{\"content\":\"";
+            emit(start + tool + "x".repeat(320_000) + "\"}}]}}");
+        }
+        // Reorder content, role, reason and outer type; even a text field in a non-text block is ignored.
+        String prefix = "{\"message\":{\"content\":[{\"text\":\"first界\",\"type\":\"text\"},{\"text\":\"" + MARKER;
+        System.out.writeBytes(prefix.getBytes(StandardCharsets.UTF_8));
+        byte[] chunk = "x".repeat(64 * 1024).getBytes(StandardCharsets.UTF_8);
+        for (int i = 0; i < ("large-assistant".equals(mode) ? 432 : 6); i++) {
+            System.out.write(chunk);
+        }
+        String trailer = "\"role\":\"assistant\",\"stopReason\":\"stop\"},\"type\":\"message_end\"}";
+        if ("malformed-large-assistant".equals(mode)) {
+            emit("\",\"type\":\"thinking\",\"extra\":{\"a\":1,\"a\":2}}]," + trailer);
+        } else {
+            emit("\",\"type\":\"thinking\"},{\"type\":\"text\",\"text\":\"second\\nline\"}]," + trailer + "\r");
         }
     }
 
