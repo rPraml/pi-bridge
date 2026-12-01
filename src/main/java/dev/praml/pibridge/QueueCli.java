@@ -52,6 +52,9 @@ final class QueueCli {
                     UUID id = id(args[2]);
                     var status = queue(args[1]).status(id, showOutput, showCheckpoint);
                     var json = statusJson(status);
+                    if (status.quota() != null) {
+                        json.set("quota", status.quota());
+                    }
                     if (showOutput) {
                         json.put("verificationOutput", status.verificationOutput());
                     }

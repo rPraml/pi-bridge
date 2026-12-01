@@ -68,14 +68,14 @@ class TaskQueueTest {
     @Test
     void migratesAndReopensWithoutDuplicatesAndRejectsNewerSchema() throws Exception {
         assertTrue(Files.size(temp.resolve("queue space ?#%é").resolve(QueueDatabase.DB_NAME)) > 0);
-        assertEquals(6, scalar(database, "PRAGMA user_version"));
+        assertEquals(7, scalar(database, "PRAGMA user_version"));
         var submitted = queue.submit("key", null, "synthetic");
         var reopened = new TaskQueue(new QueueDatabase(temp.resolve("queue space ?#%é")));
         assertEquals(submitted, reopened.status(submitted.id()).task());
         assertEquals(List.of(QUEUED), states(submitted.id()));
-        sql(database, "PRAGMA user_version = 7");
+        sql(database, "PRAGMA user_version = 8");
         assertEquals(SCHEMA, assertThrows(TaskQueue.Refusal.class, () -> new TaskQueue(database)).kind);
-        assertEquals(7, scalar(database, "PRAGMA user_version"));
+        assertEquals(8, scalar(database, "PRAGMA user_version"));
     }
 
     @Test
@@ -104,7 +104,7 @@ class TaskQueueTest {
         dropCheckpointColumns();
         sql(database, "PRAGMA user_version = 5");
         queue = new TaskQueue(database);
-        assertEquals(6, scalar(database, "PRAGMA user_version"));
+        assertEquals(7, scalar(database, "PRAGMA user_version"));
         assertEquals("x", queue.status(previous.id(), true).verificationOutput());
         assertNull(queue.status(previous.id(), false, true).executionCheckpoint());
 
@@ -247,7 +247,7 @@ class TaskQueueTest {
         var results = together(jobs);
         assertEquals(1, new HashSet<>(results).size());
         var reopened = new QueueDatabase(fresh);
-        assertEquals(6, scalar(reopened, "PRAGMA user_version"));
+        assertEquals(7, scalar(reopened, "PRAGMA user_version"));
         assertEquals(1, scalar(reopened, "SELECT count(*) FROM audit"));
     }
 
@@ -495,6 +495,9 @@ class TaskQueueTest {
     }
 
     private void dropCheckpointColumns() throws SQLException {
+        sql(database, "DROP TABLE quota_group");
+        sql(database, "DROP TABLE quota_task");
+        sql(database, "ALTER TABLE tasks DROP COLUMN quota_phase");
         sql(database, "ALTER TABLE tasks DROP COLUMN execution_patch");
         sql(database, "ALTER TABLE tasks DROP COLUMN execution_diagnostics");
     }

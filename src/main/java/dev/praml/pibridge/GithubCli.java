@@ -29,8 +29,14 @@ final class GithubCli {
     }
 
     static int run(String[] args, Map<String, String> env, PrintStream out, PrintStream err, Path dockerCli) {
+        return run(args, env, out, err, dockerCli, Clock.systemUTC());
+    }
+
+    static int run(String[] args, Map<String, String> env, PrintStream out, PrintStream err, Path dockerCli, Clock clock) {
         try {
-            if (args.length > 1 && "run".equals(args[1]) && !"owner-approved".equals(env.get("PI_BRIDGE_GITHUB_ACCEPT_RISK"))) {
+            if (args.length > 1 && List
+                    .of("run", "resume")
+                    .contains(args[1]) && !"owner-approved".equals(env.get("PI_BRIDGE_GITHUB_ACCEPT_RISK"))) {
                 err.println("pi-bridge: GitHub dispatch is disabled without explicit owner acceptance (see GITHUB.md)");
                 return 1;
             }
@@ -41,11 +47,11 @@ final class GithubCli {
                 case "preview" -> require(args.length == 6);
                 case "run" -> require((args.length == 10 || args.length == 11) && args[6].matches("[0-9a-f]{64}"));
                 case "reconcile" -> require(args.length == 5);
+                case "resume" -> require(args.length == 8 || args.length == 9);
                 default -> throw new IllegalArgumentException();
             }
             var config = GithubConfig.load(Path.of(args[2]));
             var database = new QueueDatabase(Path.of(args[3]));
-            var clock = Clock.systemUTC();
             var api = GithubApi.configure(env, clock);
             if ("poll".equals(command)) {
                 poll(config, database, api, clock, err, args.length == 5);
@@ -65,6 +71,9 @@ final class GithubCli {
                 out.println(GithubDispatch.reconcile(api, publication, id));
                 return 0;
             }
+            if ("resume".equals(command)) {
+                return resume(args, env, out, err, dockerCli, config, api, database, clock);
+            }
             int thread = Integer.parseInt(args[5]);
             require(thread > 0);
             String repository = args[4].toLowerCase(Locale.ROOT);
@@ -74,9 +83,27 @@ final class GithubCli {
                 var git = new GithubGit(api, env.getOrDefault("PI_BRIDGE_GIT", "/usr/bin/git"));
                 var dispatch = new GithubDispatch(api, git, docker, args[7], args[args.length - 1], err);
                 String digest = args[6];
-                LocalWorker.GithubGate gate = (queue, owner) -> {
-                    return claim(config, api, clock, repository, thread, digest, queue, owner, dispatch::scope);
+                String slot = env.get("PI_BRIDGE_QUOTA_SLOT");
+                String group = env.get("PI_BRIDGE_QUOTA_GROUP");
+                String registryValue = env.get("PI_BRIDGE_QUOTA_REGISTRY");
+                require((slot == null) == (group == null) && (group == null) == (registryValue == null));
+                var registry = registryValue == null ? null : QuotaRegistry.directory(registryValue);
+                var queue = new TaskQueue(database);
+                ScopeCheck scope = (selected, number, store) -> {
+                    dispatch.scope(selected, number, store);
+                    if (slot == null || group == null || registry == null) {
+                        return null;
+                    }
+                    require(group.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}"));
+                    var path = Path.of(slot);
+                    QuotaCheckpoint.checkEmptySlot(path);
+                    String fingerprint = dispatch.fingerprint(policy(config, selected, registry));
+                    QuotaRegistry.bind(registry, group, queueRegistration(database, docker), true);
+                    var intake = new GithubIntake(config, api, store, clock);
+                    dispatch.resumable(id -> revalidate(queue, intake, selected, thread, id, digest), clock);
+                    return new QuotaState.Plan(path.toString(), group, selected.configured(), thread, digest, fingerprint);
                 };
+                LocalWorker.GithubGate gate = (q, owner) -> claim(config, api, clock, repository, thread, digest, q, owner, scope);
                 var task = new LocalWorker(docker, err).runGithub(database, gate, dispatch::execute);
                 if (task == null) {
                     return notReady(err);
@@ -86,7 +113,7 @@ final class GithubCli {
                     return 0;
                 }
                 out.println(JSON.createObjectNode().put("task", task.id().toString()).put("state", task.state().name()));
-                return 1;
+                return task.state() == TaskQueue.State.WAITING_QUOTA ? 0 : 1;
             }
             var lock = database.lockGithub();
             try (lock) {
@@ -122,7 +149,7 @@ final class GithubCli {
 
     @FunctionalInterface
     private interface ScopeCheck {
-        void check(GithubIntake.Repository repository,
+        QuotaState.@Nullable Plan check(GithubIntake.Repository repository,
                 int thread,
                 GithubStore store) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException;
     }
@@ -136,8 +163,7 @@ final class GithubCli {
             String digest,
             TaskQueue queue,
             String owner) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
-        return claim(config, api, clock, repository, thread, digest, queue, owner, (selected, number, store) -> {
-        });
+        return claim(config, api, clock, repository, thread, digest, queue, owner, (selected, number, store) -> null);
     }
 
     private static TaskQueue.@Nullable Claim claim(GithubConfig config,
@@ -159,9 +185,133 @@ final class GithubCli {
             if (batch == null || !batch.digest().equals(digest)) {
                 return null;
             }
-            scope.check(selected, thread, store);
-            return store.handoff(batch, owner, clock.instant());
+            var plan = scope.check(selected, thread, store);
+            return store.handoff(batch, owner, clock.instant(), plan);
         }
+    }
+
+    private static int resume(String[] args,
+            Map<String, String> env,
+            PrintStream out,
+            PrintStream err,
+            Path dockerCli,
+            GithubConfig config,
+            GithubApi api,
+            QueueDatabase database,
+            Clock clock) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+        var id = UUID.fromString(args[4]);
+        var queue = new TaskQueue(database);
+        var initial = queue.transaction(false, connection -> QuotaState.read(connection, id));
+        if (initial == null) {
+            return notReady(err);
+        }
+        String registryValue = env.get("PI_BRIDGE_QUOTA_REGISTRY");
+        require(registryValue != null);
+        var registry = QuotaRegistry.directory(Objects.requireNonNull(registryValue));
+        var docker = DockerWorker.github(args[6], env, args.length == 9 ? args[7] : null, dockerCli);
+        var git = new GithubGit(api, env.getOrDefault("PI_BRIDGE_GIT", "/usr/bin/git"));
+        var dispatch = new GithubDispatch(api, git, docker, args[5], args[args.length - 1], err);
+        LocalWorker.GithubGate gate = (q, owner) -> {
+            var saved = q.transaction(false, connection -> QuotaState.read(connection, id));
+            var state = q.status(id).task().state();
+            if (saved == null || state != TaskQueue.State.WAITING_QUOTA || saved.eligible() > clock.millis()) {
+                return null;
+            }
+            var plan = saved.plan();
+            if (!q.transaction(false, c -> QuotaState.available(c, plan.group(), clock.millis()))) {
+                return null;
+            }
+            QuotaRegistry.bind(registry, plan.group(), queueRegistration(database, docker), false);
+            var lock = q.lockGithub();
+            try (lock) {
+                var store = new GithubStore(q);
+                var intake = new GithubIntake(config, api, store, clock);
+                var selected = find(intake, plan.repository());
+                boolean valid;
+                try {
+                    dispatch.scope(selected, plan.thread(), store);
+                    String current = dispatch.fingerprint(policy(config, selected, registry));
+                    valid = plan.fingerprint().equals(current) && intake.revalidate(selected, plan.thread(), id, plan.digest());
+                } catch (GithubDispatch.ScopeChanged e) {
+                    valid = false;
+                } catch (GithubApi.ApiException e) {
+                    if (e.statusCode() != 404) {
+                        throw e;
+                    }
+                    valid = false;
+                }
+                if (!valid) {
+                    q.transaction(true, c -> {
+                        String reason = "RESUME_AUTHORIZATION_OR_CONFIGURATION_CHANGED";
+                        var waiting = TaskQueue.State.WAITING_QUOTA;
+                        var paused = TaskQueue.State.PAUSED_RECOVERY;
+                        if (TaskQueue.transition(c, id, waiting, null, paused, null, null, reason)) {
+                            QuotaState.settle(c, id, TaskQueue.State.PAUSED_RECOVERY, null, clock.instant());
+                        }
+                        return null;
+                    });
+                    return null;
+                }
+                dispatch.resumable(task -> revalidate(q, intake, selected, plan.thread(), task, plan.digest()), clock);
+                return q.transaction(true, c -> QuotaState.claim(c, id, saved, owner, clock.instant()));
+            }
+        };
+        boolean watch = "1".equals(env.get("PI_BRIDGE_QUOTA_WATCH"));
+        do {
+            TaskQueue.@Nullable Task task;
+            try {
+                task = new LocalWorker(docker, err).runGithub(database, gate, dispatch::execute);
+            } catch (TaskQueue.Refusal e) {
+                if (!watch || e.kind != TaskQueue.Refusal.Kind.WORKER_LOCKED) {
+                    throw e;
+                }
+                task = null;
+            }
+            var status = queue.status(id);
+            if (task != null && task.state() == TaskQueue.State.SUCCEEDED) {
+                out.println(status.result());
+                return 0;
+            }
+            if (status.task().state() != TaskQueue.State.WAITING_QUOTA || !watch) {
+                out.println(JSON.createObjectNode().put("task", id.toString()).put("state", status.task().state().name()));
+                return status.task().state() == TaskQueue.State.WAITING_QUOTA ? 0 : 1;
+            }
+            var info = Objects.requireNonNull(status.quota());
+            long left = Instant.parse(info.path("nextProbeAt").stringValue()).toEpochMilli() - clock.millis();
+            Thread.sleep(Duration.ofMillis(Math.clamp(left, 1_000, 30_000)));
+        } while (!Thread.currentThread().isInterrupted());
+        throw new InterruptedException();
+    }
+
+    private static boolean revalidate(TaskQueue queue,
+            GithubIntake intake,
+            GithubIntake.Repository repository,
+            int thread,
+            UUID task,
+            String digest) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
+        var lock = queue.lockGithub();
+        try (lock) {
+            return intake.revalidate(repository, thread, task, digest);
+        }
+    }
+
+    private static String queueRegistration(QueueDatabase database, DockerWorker docker) {
+        return GithubStore.hash(docker.scope() + "\n" + database.directory());
+    }
+
+    private static String policy(GithubConfig config, GithubIntake.Repository selected, Path registry) {
+        var section = selected.policy();
+        return JSON
+                .createArrayNode()
+                .add(registry.toString())
+                .add(selected.section())
+                .add(JSON.valueToTree(section.repositories().stream().sorted().toList()))
+                .add(JSON.valueToTree(section.users().stream().sorted().toList()))
+                .add(JSON.valueToTree(section.teams().stream().sorted().toList()))
+                .add(JSON.valueToTree(config.excludedUsers().stream().sorted().toList()))
+                .add(section.pollInterval().toString())
+                .add(section.debounce().toString())
+                .toString();
     }
 
     private static GithubIntake.Repository find(GithubIntake intake,

@@ -24,6 +24,73 @@ def git(*args, cwd):
     return subprocess.check_output(["/usr/bin/git", *args], cwd=cwd, stderr=subprocess.DEVNULL)
 
 
+def emit(event):
+    print(json.dumps(event), flush=True)
+
+
+def resumable(create, binds, commit):
+    request = json.loads(sys.stdin.readline())
+    assert request["type"] == "get_state"
+    previous = next((json.loads(arg.split("=", 1)[1]) for arg in create if arg.startswith("PI_BRIDGE_PREVIOUS_BUDGET=")), None)
+    workspace = Path(binds["/workspace"])
+    directory = Path(binds["/dispatch-sessions"])
+    timestamp = "2026-01-02T03:04:05.001Z"
+    if previous is None:
+        id = value("--session-id", create)
+        file = directory / ("fixture_" + id + ".jsonl")
+        transcript = [{"type": "session", "version": 3, "id": id, "cwd": "/workspace", "timestamp": timestamp}]
+        (workspace / "effects").write_text("first\n")
+        (workspace / "progress.ignored").write_text("ignored\n")
+    else:
+        file = directory / Path(value("--session", create)).name
+        transcript = [json.loads(line) for line in file.read_text().splitlines()]
+        id = transcript[0]["id"]
+        assert (workspace / "progress.ignored").read_text() == "ignored\n"
+        assert (workspace / "effects").read_text() == "first\n"
+    name = "/dispatch-sessions/" + file.name
+    emit({"type": "response", "id": request["id"], "command": "get_state", "success": True, "data": {
+        "sessionFile": name, "sessionId": id, "thinkingLevel": "low", "isStreaming": False, "isCompacting": False,
+        "pendingMessageCount": 0, "model": {"provider": "openai-codex", "id": "gpt-6.2-sol", "api": "openai-codex-responses"}}})
+    request = json.loads(sys.stdin.readline())
+    assert request["type"] == "prompt"
+    assert request["message"].startswith("Continue the same approved assignment") == (previous is not None)
+    emit({"type": "response", "id": request["id"], "command": "prompt", "success": True, "data": {"disposition": "started"}})
+    quota = previous is None or previous["requests"] == 2
+    limit = json.loads(next(arg.split("=", 1)[1] for arg in create if arg.startswith("PI_BRIDGE_CODING_LIMITS=")))["requests"]
+    exhausted = previous is not None and previous["requests"] >= limit
+    for role, extra in (("user", {"content": request["message"]}), ("assistant", {"provider": "openai-codex", "model": "gpt-6.2-sol",
+            "stopReason": "error" if quota or exhausted else "stop", "errorMessage": "synthetic", "content": []})):
+        transcript.append({"type": "message", "id": str(len(transcript)), "parentId": transcript[-1]["id"] if len(transcript) > 1 else None,
+                           "timestamp": timestamp, "message": {"role": role, **extra}})
+    file.write_text(''.join(json.dumps(line) + "\n" for line in transcript))
+    requests = 2 if previous is None else 3 if quota or exhausted else 5
+    usage = 1 if quota or exhausted else 3
+    ledger = {"version": 1, "activeMillis": len(transcript), "requests": requests, "completed": requests,
+              "compactions": 0, "repairs": 0, "usageSamples": usage, "costSamples": usage, "quotaRejections": requests - usage,
+              "input": usage * 60, "output": usage * 15, "cacheRead": usage * 7, "cacheWrite": 0, "cost": usage * .001,
+              "providerFailure": None, "warnings": [], "stop": None, "probeSucceeded": not quota and not exhausted}
+    if quota:
+        ledger.update(providerFailure="QUOTA_EXHAUSTED", providerStatus=429, providerCode="usage_limit_reached",
+                      providerAttemptKind="PRIMARY", providerRetryAtMillis=4000000000000)
+    if exhausted:
+        ledger["stop"] = {"reason": "REQUESTS", "observed": requests, "limit": limit}
+    Path(binds["/dispatch-budget"]).write_text(json.dumps(ledger))
+    emit({"type": "message_end", "message": transcript[-1]["message"]})
+    emit({"type": "agent_settled", "aborted": False})
+    stats = json.loads(sys.stdin.readline())
+    emit({"type": "response", "id": stats["id"], "command": "get_session_stats", "success": True, "data": {}})
+    assert sys.stdin.read() == ""
+    if not quota and not exhausted:
+        (workspace / "effects").write_text("first\nsecond\n")
+        with TemporaryDirectory() as scratch:
+            work = Path(scratch)
+            git("clone", "--no-hardlinks", binds["/dispatch-source"], ".", cwd=work)
+            git("checkout", "--detach", commit, cwd=work)
+            (work / "result.txt").write_text("changed\n")
+            git("add", "-A", cwd=work)
+            Path(binds["/dispatch.patch"]).write_bytes(git("diff", "--cached", "--binary", "--full-index", commit, cwd=work))
+
+
 match args[0]:
     case "info":
         print("synthetic true true true true []")
@@ -78,6 +145,9 @@ match args[0]:
             sys.exit(0)
         assert value("--entrypoint", create) == "/usr/local/bin/pi-bridge-budget-worker"
         commit = create[create.index("--entrypoint") + 3]
+        if "--session-dir" in create:
+            resumable(create, binds, commit)
+            sys.exit(0)
         request = json.loads(sys.stdin.readline())
         assert request["type"] == "prompt"
         approved = json.loads("{" + request["message"].split("\n{", 1)[1])["approvedComments"]

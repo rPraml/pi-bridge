@@ -24,6 +24,50 @@ import static dev.praml.pibridge.RpcFailure.Kind.CLEANUP;
 final class GithubDispatch {
     private static final Pattern BASE = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
     private static final Duration API_BUDGET = Duration.ofSeconds(30);
+    private static final String CONTINUATION = """
+            Continue the same approved assignment from the saved checkpoint.
+            Inspect durable workspace state as needed. Do not repeat completed actions or publish.
+            Do not assume processes or temporary files survived.
+            """;
+
+    static final class ScopeChanged extends IOException {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
+
+        ScopeChanged(String message) {
+            super(message);
+        }
+    }
+
+    @FunctionalInterface
+    interface Authority {
+        boolean valid(UUID task) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal;
+    }
+
+    private @Nullable Authority authority;
+    private java.time.Clock clock = java.time.Clock.systemUTC();
+
+    void resumable(Authority authority, java.time.Clock clock) {
+        this.authority = authority;
+        this.clock = clock;
+    }
+
+    String fingerprint(String policy) {
+        var selected = Objects.requireNonNull(target);
+        return GithubStore.hash(JSON
+                .createArrayNode()
+                .add(policy)
+                .add(docker.resumeFingerprint())
+                .add(selected.repository)
+                .add(selected.slug)
+                .add(selected.thread)
+                .add(selected.observer)
+                .add(selected.base)
+                .add(baseCommit)
+                .add(JSON.valueToTree(test))
+                .toString());
+    }
+
     private static final String CODE_PROMPT = """
             Implement the approved coding request in the checked-out repository. Make changes in /workspace;
             do not push, publish, or include credentials. The bridge exports working tree changes and verifies them separately.
@@ -110,20 +154,42 @@ final class GithubDispatch {
         String stage = "GITHUB_FETCH";
         var selected = Objects.requireNonNull(target);
         long started = System.nanoTime();
+        QuotaState.@Nullable Saved saved = null;
+        QuotaState.@Nullable Settlement settlement = null;
         try (var scratch = new PiExecution.Scratch("pi-bridge-" + claim.id() + "-")) {
+            saved = queue.transaction(false, connection -> QuotaState.read(connection, claim.id()));
             var source = git.fetch(scratch.path, selected.slug, selected.base, baseCommit);
             var privateFile = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
-            var patch = Files.createFile(scratch.path.resolve("result.patch"), privateFile);
-            var ledger = Files.createFile(scratch.path.resolve("budget.json"), privateFile);
+            Path patch;
+            Path ledger;
+            DockerWorker.@Nullable Resume resume = null;
+            if (saved == null) {
+                patch = Files.createFile(scratch.path.resolve("result.patch"), privateFile);
+                ledger = Files.createFile(scratch.path.resolve("budget.json"), privateFile);
+            } else {
+                stage = "GITHUB_CHECKPOINT";
+                var store = QuotaCheckpoint.open(Path.of(saved.plan().slot()), claim.id());
+                var attempt = store.prepare(saved.generation(), saved.seal());
+                var existing = attempt.sessionFile();
+                String session = existing == null ? null : "/dispatch-sessions/" + existing.getFileName();
+                var identity = new PiExecution.Session(claim.id().toString(), session, docker.resumableModel());
+                patch = attempt.patch();
+                ledger = attempt.ledger();
+                resume = new DockerWorker.Resume(attempt, identity, saved.balance());
+            }
             stage = "GITHUB_CODE";
             long codingStarted = System.nanoTime();
             JsonNode result;
             try {
-                var checkout = new DockerWorker.Checkout(source, baseCommit, patch, ledger, null);
-                result = docker.run(claim, CODE_PROMPT + claim.prompt(), checkout);
+                var checkout = new DockerWorker.Checkout(source, baseCommit, patch, ledger, null, resume);
+                String message = resume != null && resume.priorBudget() != null ? CONTINUATION : CODE_PROMPT + claim.prompt();
+                result = docker.run(claim, message, checkout);
             } catch (RpcFailure failure) {
                 if (failure.kind == CLEANUP || failure.kind == RpcFailure.Kind.CANCELLED || PiExecution.reportCleanup(failure, err)) {
                     throw failure;
+                }
+                if (saved != null && resume != null) {
+                    return quotaFailure(saved, resume, ledger, codingStarted, started, failure);
                 }
                 return codingFailure(patch, ledger, codingStarted, started, failure);
             }
@@ -131,12 +197,22 @@ final class GithubDispatch {
             var execution = snapshot.diagnostics();
             var codingRpc = result.path("codingRpc");
             execution.set("codingRpc", codingRpc);
+            if (saved != null) {
+                execution.put("quotaWaitMillis", saved.waiting());
+                settlement = settlement(saved, snapshot, null);
+                boolean missedProbe = saved.probes() > 0 && !snapshot.probeSucceeded();
+                if (!snapshot.advances(saved.balance()) || !snapshot.knownOrRejected() || missedProbe) {
+                    return TaskQueue.Outcome.paused("GITHUB_CODE_UNCERTAIN_ACCOUNTING", settlement);
+                }
+            }
             err.println("pi-bridge: coding execution " + execution);
             if (snapshot.stop() != null || snapshot.providerFailure() != null || !snapshot.completeAccounting()) {
-                return partial(patch, ledgerReason(snapshot), execution);
+                String reason = ledgerReason(snapshot);
+                return saved == null ? partial(patch, reason, execution) : TaskQueue.Outcome.paused(reason, settlement);
             }
             if (!"stop".equals(result.path("stopReason").stringValue(null))) {
-                return partial(patch, "GITHUB_CODE_INCOMPLETE", execution);
+                String reason = "GITHUB_CODE_INCOMPLETE";
+                return saved == null ? partial(patch, reason, execution) : TaskQueue.Outcome.paused(reason, settlement);
             }
             stage = "GITHUB_PATCH";
             String commit = git.candidate(source, patch, baseCommit, selected.thread);
@@ -148,9 +224,13 @@ final class GithubDispatch {
             if (failed != null) {
                 err.println("pi-bridge: verification failed; use status with --verification-output to inspect local diagnostics");
                 execution.put("elapsedMillis", elapsed(started));
-                return failed.withExecutionCheckpoint(readPatch(patch), execution);
+                var recorded = failed.withExecutionCheckpoint(readPatch(patch), execution);
+                return settlement == null ? recorded : recorded.withQuota(settlement);
             }
             stage = "GITHUB_PREFLIGHT";
+            if (authority != null && !authority.valid(claim.id())) {
+                return TaskQueue.Outcome.paused("GITHUB_PUBLICATION_AUTHORIZATION_CHANGED", settlement);
+            }
             var publication = selected.publication(baseCommit, commit);
             api.within(API_BUDGET, () -> {
                 verifyTarget(api, publication, api.get("/repos/" + publication.slug()));
@@ -170,20 +250,63 @@ final class GithubDispatch {
             published.set("codingRpc", codingRpc);
             execution.put("elapsedMillis", elapsed(started));
             published.set("execution", execution);
-            return TaskQueue.Outcome.success(published);
+            var outcome = TaskQueue.Outcome.success(published);
+            return settlement == null ? outcome : outcome.withQuota(settlement);
         } catch (RpcFailure e) {
             String diagnostics = e.rpcDiagnostics == null ? "" : "; coding RPC " + e.rpcDiagnostics;
             err.println("pi-bridge: " + stage + " " + e.getMessage() + diagnostics);
             boolean cleanup = PiExecution.reportCleanup(e, err) || e.kind == CLEANUP;
+            if (saved != null && !cleanup && e.kind != RpcFailure.Kind.CANCELLED) {
+                return TaskQueue.Outcome.paused(stage + "_" + e.kind.name(), settlement);
+            }
             return TaskQueue.Outcome.failure(stage + "_" + e.kind.name(), cleanup);
         } catch (IOException | SQLException | TaskQueue.Refusal | SecurityException e) {
             String http = e instanceof GithubApi.ApiException failure ? " (HTTP " + failure.statusCode() + ")" : "";
             err.println("pi-bridge: " + stage + " failed" + http + "; inspect status. If publication started, use github reconcile.");
-            return TaskQueue.Outcome.failure(stage, PiExecution.reportCleanup(e, err));
+            boolean cleanup = PiExecution.reportCleanup(e, err);
+            if (saved != null && !cleanup && !stage.equals("GITHUB_PUSH") && !stage.equals("GITHUB_PR")) {
+                return TaskQueue.Outcome.paused(stage, settlement);
+            }
+            var outcome = TaskQueue.Outcome.failure(stage, cleanup);
+            return settlement == null ? outcome : outcome.withQuota(settlement);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return TaskQueue.Outcome.failure(stage + "_INTERRUPTED", PiExecution.reportCleanup(e, err));
         }
+    }
+
+    private QuotaState.Settlement settlement(QuotaState.Saved saved, CodingBudget.Snapshot snapshot, @Nullable String seal) {
+        var balance = snapshot.balance();
+        String handoff = balance != null && snapshot.advances(saved.balance()) ? balance.toString() : null;
+        long retryAt = snapshot.retryAtMillis();
+        return new QuotaState.Settlement(saved.generation(), seal, handoff, snapshot.diagnostics(), clock.millis(), retryAt);
+    }
+
+    private TaskQueue.Outcome quotaFailure(QuotaState.Saved saved,
+            DockerWorker.Resume resume,
+            Path ledger,
+            long codingStarted,
+            long started,
+            RpcFailure failure) {
+        var snapshot = docker.codingBudget().read(ledger, elapsed(codingStarted), elapsed(started));
+        var execution = snapshot.diagnostics();
+        execution.put("quotaWaitMillis", saved.waiting());
+        if (failure.rpcDiagnostics != null) {
+            execution.set("codingRpc", failure.rpcDiagnostics);
+        }
+        boolean safeAccounting = snapshot.knownOrRejected() && snapshot.advances(saved.balance());
+        if (snapshot.stop() == null && snapshot.settledPrimaryQuota() && failure.settledSessionFile != null && safeAccounting) {
+            try {
+                String file = Path.of(failure.settledSessionFile).getFileName().toString();
+                String seal = resume.attempt().seal(file, resume.session().id());
+                return TaskQueue.Outcome.waiting(settlement(saved, snapshot, seal));
+            } catch (IOException e) {
+                return TaskQueue.Outcome.paused("GITHUB_CHECKPOINT_INVALID", settlement(saved, snapshot, null));
+            }
+        }
+        boolean attributed = snapshot.stop() != null || snapshot.providerFailure() != null;
+        String reason = attributed ? ledgerReason(snapshot) : "GITHUB_CODE_" + failure.kind.name();
+        return TaskQueue.Outcome.paused(reason, settlement(saved, snapshot, null));
     }
 
     private TaskQueue.Outcome codingFailure(Path patch,
@@ -318,11 +441,11 @@ final class GithubDispatch {
                 .equals(info.path("default_branch").stringValue(null)) || !publication
                 .baseCommit()
                 .equals(ref(api, publication.repository(), publication.base()))) {
-            throw new IOException("default branch, reviewed commit or write access changed");
+            throw new ScopeChanged("default branch, reviewed commit or write access changed");
         }
         var thread = api.get(root(publication.repository()) + "/issues/" + publication.thread());
         if (thread.path("number").intValue(0) != publication.thread() || !"open".equals(thread.path("state").stringValue(null))) {
-            throw new IOException("GitHub source thread is no longer open");
+            throw new ScopeChanged("GitHub source thread is no longer open");
         }
     }
 
@@ -330,13 +453,13 @@ final class GithubDispatch {
         if (info.path("id").longValue(0) != publication.repository() || !publication
                 .slug()
                 .equals(info.path("full_name").stringValue(null))) {
-            throw new IOException("GitHub repository changed");
+            throw new ScopeChanged("GitHub repository changed");
         }
     }
 
     private static void verifyObserver(GithubApi api, TaskQueue.Publication publication) throws IOException, InterruptedException {
         if (api.get("/user").path("id").longValue(0) != publication.observer()) {
-            throw new IOException("host gh login changed");
+            throw new ScopeChanged("host gh login changed");
         }
     }
 

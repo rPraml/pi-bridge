@@ -30,6 +30,11 @@ final class QueueDatabase {
     private static final Set<Object> JVM_LOCKS = ConcurrentHashMap.newKeySet();
 
     private final Path directory;
+
+    Path directory() {
+        return directory;
+    }
+
     private final String url;
 
     QueueDatabase(Path requested) throws IOException {

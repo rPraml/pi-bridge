@@ -292,12 +292,25 @@ final class GithubStore {
     }
 
     TaskQueue.@Nullable Claim handoff(Batch reviewed, String worker, Instant now) throws SQLException, TaskQueue.Refusal {
+        return handoff(reviewed, worker, now, null);
+    }
+
+    TaskQueue.@Nullable Claim handoff(Batch reviewed,
+            String worker,
+            Instant now,
+            QuotaState.@Nullable Plan quota) throws SQLException, TaskQueue.Refusal {
         return queue.transaction(true, connection -> {
             var current = ready(connection, reviewed.repository, reviewed.thread, now);
             if (!reviewed.equals(current) || Thread.currentThread().isInterrupted()) {
                 return null;
             }
+            if (quota != null && !QuotaState.available(connection, quota.group(), now.toEpochMilli())) {
+                return null;
+            }
             var claim = TaskQueue.claimGithub(connection, worker, reviewed.prompt);
+            if (quota != null) {
+                QuotaState.start(connection, claim.id(), quota);
+            }
             for (var revision : reviewed.revisions) {
                 updateRevision(connection, reviewed.repository, revision, "pending = 0, task = ?", " AND pending = 1", claim
                         .id()
@@ -308,11 +321,27 @@ final class GithubStore {
         });
     }
 
+    List<Approved> consumed(java.util.UUID task, long repo, int thread) throws SQLException, TaskQueue.Refusal {
+        return queue.transaction(false, connection -> {
+            var result = new ArrayList<Approved>();
+            String query = "SELECT * FROM github_revision WHERE task = ? AND repo = ? AND number = ?";
+            try (var stmt = sql(connection, query, task.toString(), number(repo), number(thread)); var rows = stmt.executeQuery()) {
+                while (rows.next()) {
+                    long reaction = rows.getLong("reaction");
+                    Long approvalReaction = rows.wasNull() ? null : reaction;
+                    var approval = new Approval(rows.getLong("actor"), approvalReaction, Instant.parse(rows.getString("approved")));
+                    result.add(new Approved(revision(rows), approval));
+                }
+            }
+            return result;
+        });
+    }
+
     List<StatusReaction> reactions(long repo, Map<Source, Revision> current) throws SQLException, TaskQueue.Refusal {
         return queue.transaction(false, connection -> {
             var result = new ArrayList<StatusReaction>();
             try (var stmt = sql(connection, """
-                    SELECT r.*, t.state FROM github_revision r LEFT JOIN tasks t ON r.task = t.id
+                    SELECT r.*, coalesce(t.quota_phase, t.state) AS state FROM github_revision r LEFT JOIN tasks t ON r.task = t.id
                     WHERE r.repo = ? AND (r.pending = 1 OR r.task IS NOT NULL) AND r.status_bits <> 7
                     """, number(repo)); var rows = stmt.executeQuery()) {
                 while (rows.next() && result.size() < 20) {
@@ -327,7 +356,7 @@ final class GithubStore {
                         String state = rows.getString("state");
                         if (TaskQueue.State.SUCCEEDED.name().equals(state)) {
                             addReaction(result, revision, bits, 4, "hooray");
-                        } else if (!Set.of("RUNNING", "CANCEL_REQUESTED").contains(state)) {
+                        } else if (!Set.of("RUNNING", "CANCEL_REQUESTED", "WAITING_QUOTA").contains(state)) {
                             addReaction(result, revision, bits, 4, "confused");
                         }
                     }

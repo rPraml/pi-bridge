@@ -1,9 +1,14 @@
-import { closeSync, constants, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, readSync, readlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, readSync, readlinkSync, readdirSync, statfsSync, writeSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { ExecutionBudget } from './execution-budget.mjs';
+import { ExecutionBudget, readPreviousBudget } from './execution-budget.mjs';
 
 const varName = 'PI_BRIDGE_CODING_LIMITS';
+const previousRaw = process.env.PI_BRIDGE_PREVIOUS_BUDGET;
+const durable = process.env.PI_BRIDGE_DURABLE_SESSION === '1';
+delete process.env.PI_BRIDGE_PREVIOUS_BUDGET;
+delete process.env.PI_BRIDGE_DURABLE_SESSION;
+if (previousRaw !== undefined && !process.env[varName]) throw new Error('Missing coding limits for probe');
 if (process.env[varName]) {
     const limits = JSON.parse(process.env[varName]);
     const base = process.env.PI_BRIDGE_BASE_COMMIT;
@@ -15,7 +20,7 @@ if (process.env[varName]) {
     const fd = openSync('/dispatch-budget', constants.O_WRONLY | constants.O_NOFOLLOW);
     const clock = () => Math.floor(performance.now());
     const budget = new ExecutionBudget(limits, {
-        clock, workspace: () => workspaceFingerprint(base),
+        clock, durable, previous: readPreviousBudget(previousRaw), workspace: () => workspaceFingerprint(base),
         persist(state) {
             const bytes = Buffer.from(JSON.stringify({version: 1, ...state}));
             // Single writer on a pre-created inode. An interrupted write is
@@ -27,8 +32,20 @@ if (process.env[varName]) {
         warn: (metric, value, limit) => process.stderr.write(`pi-bridge: approaching ${metric} (${value}/${limit})\n`),
     });
     const timer = setInterval(() => {
-        try { budget.checkActive(); }
-        catch { process.kill(process.pid, 'SIGTERM'); }
+        try {
+            budget.checkActive();
+            if (durable) {
+                const fs = statfsSync('/workspace');
+                const headroom = fs.bavail * fs.bsize;
+                if (headroom < 32 * 1024 * 1024 || fs.ffree < 1024) budget.stop('CHECKPOINT_STORAGE', headroom, 32 * 1024 * 1024);
+                const files = readdirSync('/dispatch-sessions');
+                if (files.length > 1) budget.stop('CHECKPOINT_STORAGE', files.length, 1);
+                for (const file of files) {
+                    const size = lstatSync(`/dispatch-sessions/${file}`).size;
+                    if (size >= 24 * 1024 * 1024) budget.stop('CHECKPOINT_STORAGE', size, 24 * 1024 * 1024);
+                }
+            }
+        } catch { process.kill(process.pid, 'SIGTERM'); }
     }, 1000);
     timer.unref();
     // The pinned SDK and transport patch share this process-local guard.

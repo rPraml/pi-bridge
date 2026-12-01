@@ -32,6 +32,7 @@ final class RpcFailure extends Exception {
     final Kind kind;
     final long[] survivors;
     @Nullable ObjectNode rpcDiagnostics;
+    @Nullable String settledSessionFile;
 
     RpcFailure(Kind kind) {
         this(kind, List.of());

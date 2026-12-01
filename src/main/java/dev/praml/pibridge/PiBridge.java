@@ -28,6 +28,8 @@ public final class PiBridge {
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar github preview config.yaml /absolute/queue-dir owner/repo thread
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar github run config.yaml /absolute/queue-dir owner/repo thread
                        digest base-sha image [timeout-seconds] test-argv-json
+                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar github resume config.yaml /absolute/queue-dir task-id
+                       base-commit image [seconds] '["test-command","argument"]'
                    java -jar pi-bridge-0.0.5-SNAPSHOT.jar github reconcile config.yaml /absolute/queue-dir task-id
             Queue commands use SQLite JNI; use --enable-native-access=ALL-UNNAMED before -jar.""";
 
@@ -42,7 +44,7 @@ public final class PiBridge {
             caller.interrupt();
             try {
                 boolean docker = args.length > 1 && "worker".equals(args[0]) && "docker".equals(args[1]);
-                boolean github = args.length > 1 && "github".equals(args[0]) && "run".equals(args[1]);
+                boolean github = args.length > 1 && "github".equals(args[0]) && ("run".equals(args[1]) || "resume".equals(args[1]));
                 cleaned.await(docker || github ? 18 : 6, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();

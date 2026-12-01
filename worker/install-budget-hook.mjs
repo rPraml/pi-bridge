@@ -48,6 +48,20 @@ import { estimateContextTokens } from './compaction/index.js';`],
                 return modelRuntime.streamSimple(model, context, {...requestOptions, transport: 'sse', maxRetries: 0});
             }`],
 ]);
+// Suppress even local compaction preparation/recovery before the gate opens.
+// In particular _checkCompaction can edit the transcript before asking for a summary.
+patch('pi-coding-agent/dist/core/agent-session.js', '3b3fd8453952e6c892d80f1e04f38462736c4758681a38ca1a865bf73ccb844f', [
+    ['    async _beforeToolCall({ toolCall, args }, parentToolCallId) {', `    async _beforeToolCall({ toolCall, args }, parentToolCallId) {
+        if (globalThis.piBridgeBudget?.allowsLocalWork() === false) throw new Error('pi-bridge tool admission blocked');`],
+    ['    async executeBash(command, onChunk, options) {', `    async executeBash(command, onChunk, options) {
+        if (globalThis.piBridgeBudget?.allowsLocalWork() === false) throw new Error('pi-bridge tool admission blocked');`],
+    ['    async compact(customInstructions) {', `    async compact(customInstructions) {
+        if (globalThis.piBridgeBudget?.allowsLocalWork() === false) throw new Error('pi-bridge compaction admission blocked');`],
+    ['    async _checkCompaction(assistantMessage, skipAbortedCheck = true) {', `    async _checkCompaction(assistantMessage, skipAbortedCheck = true) {
+        if (globalThis.piBridgeBudget?.allowsLocalWork() === false) return false;`],
+    ['    async _runAutoCompaction(reason, willRetry) {', `    async _runAutoCompaction(reason, willRetry) {
+        if (globalThis.piBridgeBudget?.allowsLocalWork() === false) return false;`],
+]);
 patch(join(aiDist, 'api/openai-codex-responses.js'), '2ad1b8b3f345b2c913fbc7ba16d1cc81e422f1a50e0db555793d14287895dbf4', [
     ['        try {\n            const apiKey = options?.apiKey;', `        const budget = globalThis.piBridgeBudget;
         let ticket;
@@ -79,19 +93,49 @@ patch(join(aiDist, 'api/openai-codex-responses.js'), '2ad1b8b3f345b2c913fbc7ba16
                             request.duplex = "half";
                             request.redirect = "error";
                             budget.reserve(ticket, combinedSignal.signal, model, body, normalizedContext);
+                            // Keep the probe deadline attached after Pi's headers-only cleanup.
+                            request.signal = AbortSignal.any([request.signal, options?.signal, ticket.timeout].filter(Boolean));
                         }
-                        response = await (options?.fetch ?? globalThis.fetch)(url, request);`],
-    ['                    const errorText = await response.text();', `                    const errorText = await response.text();
-                    if (ticket) budget.observeHttpError(ticket, response.status, errorText);`],
+                        response = await (options?.fetch ?? globalThis.fetch)(url, request);
+                        if (ticket) ticket.status = response.status;`],
+    ['                    const errorText = await response.text();', `                    if (ticket) {
+                        await budget.observeHttpResponse(ticket, response);
+                        throw new Error('pi-bridge provider response failed');
+                    }
+                    const errorText = await response.text();`],
+    ['            await processStream(response, output, stream, model, grammarToolInputProperties, options);', `            const probeOptions = ticket?.timeout
+                ? {...options, signal: AbortSignal.any([options?.signal, ticket.timeout].filter(Boolean))}
+                : options;
+            await processStream(response, output, stream, model, grammarToolInputProperties, probeOptions, budget && ticket ? {
+                event: event => budget.observeStreamEvent(ticket, event),
+                bytes: ticket.probe ? count => budget.observeProbeBytes(ticket, count) : undefined,
+            } : undefined);`],
+    ['async function processStream(response, output, stream, model, grammarToolInputProperties, options) {\n    await processResponsesStream(mapCodexEvents(parseSSE(response, options?.signal), output, model, options?.onProviderStreamEvent)', `async function processStream(response, output, stream, model, grammarToolInputProperties, options, guard) {
+    await processResponsesStream(mapCodexEvents(parseSSE(response, options?.signal, guard?.bytes), output, model, options?.onProviderStreamEvent, guard?.event)`],
+    ['async function* mapCodexEvents(events, output, model, onProviderStreamEvent) {\n    for await (const event of events) {', `async function* mapCodexEvents(events, output, model, onProviderStreamEvent, observe) {
+    for await (const event of events) {
+        observe?.(event);`],
+    ['async function* parseSSE(response, signal) {', 'async function* parseSSE(response, signal, observeBytes) {'],
+    ['            const events = done ? sse.end() : sse.push(value);', `            if (!done) observeBytes?.(value.byteLength);
+            // Pi normally tolerates a final frame without a blank line. The probe
+            // must not open the gate on an EOF-flushed, potentially torn frame.
+            const events = done ? (observeBytes ? [] : sse.end()) : sse.push(value);`],
     ['            assertSuccessfulOutput(output);\n            stream.push({ type: "done"', `            assertSuccessfulOutput(output);
-            if (ticket) budget.finish(ticket, output.usage, budget.reported.has(output));
+            if (ticket) budget.finish(ticket, output.usage, budget.reported.has(output), {success: true});
             stream.push({ type: "done"`],
-    ['        catch (error) {\n            output.stopReason = options?.signal?.aborted', `        catch (error) {
-            if (ticket) {
-                try { budget.finish(ticket, output.usage, budget.reported.has(output)); }
-                catch (stop) { error = stop; }
+    ['            output.errorMessage = formatProviderError(normalizeProviderError(error));\n            stream.push({ type: "error"', `            if (budget) {
+                if (ticket) {
+                    try { budget.finish(ticket, output.usage, budget.reported.has(output), {success: false, interrupted: options?.signal?.aborted}); }
+                    catch { /* The ledger may already contain the local stop. Never echo the exception. */ }
+                }
+                delete output.rawStopReason;
+                if (ticket?.probe) output.content.length = 0;
+                output.errorMessage = budget.failureMessage();
             }
-            output.stopReason = options?.signal?.aborted`],
+            else {
+                output.errorMessage = formatProviderError(normalizeProviderError(error));
+            }
+            stream.push({ type: "error"`],
 ]);
 patch(join(aiDist, 'api/openai-responses-shared.js'), 'b3a84cba157b7284d56ecf1b32d5204076d93e41668a7f05a747d069bbff9e43', [
     ['            const inputDetails = response.usage.input_tokens_details;', `            const rawUsage = response.usage;
@@ -103,4 +147,4 @@ patch(join(aiDist, 'api/openai-responses-shared.js'), 'b3a84cba157b7284d56ecf1b3
             }
             const inputDetails = response.usage.input_tokens_details;`],
 ]);
-symlinkSync(join(modules, aiDist), '/opt/pi-bridge/pi-ai-dist');
+symlinkSync(join(modules, aiDist), join(process.argv[3] ?? '/opt/pi-bridge', 'pi-ai-dist'));

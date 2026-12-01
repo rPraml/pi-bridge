@@ -2,5 +2,6 @@
 !fixture.Dockerfile
 !fixture-pi.mjs
 !fixture-sdk-stub.mjs
+!fixture-resume-provider.mjs
 !parent-1.pom
 !serve-test-repository

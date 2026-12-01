@@ -1,0 +1,213 @@
+package dev.praml.pibridge;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.UUID;
+import org.jspecify.annotations.Nullable;
+import tools.jackson.databind.node.ObjectNode;
+
+import static dev.praml.pibridge.PiRpc.JSON;
+import static dev.praml.pibridge.TaskQueue.State.PAUSED_RECOVERY;
+import static dev.praml.pibridge.TaskQueue.State.RUNNING;
+import static dev.praml.pibridge.TaskQueue.State.WAITING_QUOTA;
+import static dev.praml.pibridge.TaskQueue.sql;
+
+/**
+ * A durable single-flight per configured account group in the installation's dispatch queue.
+ */
+final class QuotaState {
+    private static final long CADENCE = Duration.ofMinutes(15).toMillis();
+
+    private QuotaState() {
+    }
+
+    record Plan(String slot, String group, String repository, int thread, String digest, String fingerprint) {
+    }
+
+    record Saved(Plan plan, long generation, @Nullable String seal, @Nullable String balance, long eligible, long waiting, long waitSince,
+                 int probes) {
+    }
+
+    record Settlement(long generation, @Nullable String seal, @Nullable String balance, @Nullable ObjectNode diagnostics, long now,
+                      long providerRetryAt) {
+    }
+
+    static void migrate(Statement sql) throws SQLException {
+        sql.executeUpdate("""
+                CREATE TABLE quota_task (
+                    task TEXT PRIMARY KEY REFERENCES tasks(id), slot TEXT NOT NULL UNIQUE, quota_group TEXT NOT NULL,
+                    repository TEXT NOT NULL, thread INTEGER NOT NULL, digest TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                    generation INTEGER NOT NULL DEFAULT 1, seal TEXT, balance TEXT,
+                    eligible INTEGER NOT NULL DEFAULT 0, waiting INTEGER NOT NULL DEFAULT 0,
+                    wait_since INTEGER NOT NULL DEFAULT 0, probes INTEGER NOT NULL DEFAULT 0,
+                    sealed_generation INTEGER, reported_generation INTEGER, diagnostics TEXT
+                ) STRICT
+                """);
+        sql.executeUpdate("""
+                CREATE TABLE quota_group (
+                    name TEXT PRIMARY KEY, eligible INTEGER NOT NULL, holder TEXT REFERENCES tasks(id)
+                ) STRICT
+                """);
+    }
+
+    static boolean available(Connection connection, String group, long now) throws SQLException {
+        try (var stmt = sql(connection, "SELECT eligible, holder FROM quota_group WHERE name = ?", group); var rows = stmt.executeQuery()) {
+            return !rows.next() || (rows.getString(2) == null && rows.getLong(1) <= now);
+        }
+    }
+
+    static void start(Connection connection, UUID id, Plan plan) throws SQLException {
+        try (var stmt = sql(connection, """
+                INSERT INTO quota_task(task, slot, quota_group, repository, thread, digest, fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, id.toString(), plan.slot, plan.group, plan.repository, Integer.toString(plan.thread), plan.digest, plan.fingerprint)) {
+            stmt.executeUpdate();
+        }
+        hold(connection, id, plan.group);
+    }
+
+    private static void hold(Connection connection, UUID id, String group) throws SQLException {
+        try (var stmt = sql(connection, """
+                INSERT INTO quota_group VALUES (?, 0, ?) ON CONFLICT(name) DO UPDATE SET holder = excluded.holder
+                WHERE quota_group.holder IS NULL
+                """, group, id.toString())) {
+            if (stmt.executeUpdate() != 1) {
+                throw new SQLException("quota group already held");
+            }
+        }
+    }
+
+    static boolean exists(Connection connection, UUID id) throws SQLException {
+        return read(connection, id) != null;
+    }
+
+    static @Nullable Saved read(Connection connection, UUID id) throws SQLException {
+        try (var stmt = sql(connection, "SELECT * FROM quota_task WHERE task = ?", id.toString()); var rows = stmt.executeQuery()) {
+            if (!rows.next()) {
+                return null;
+            }
+            var plan = new Plan(rows.getString("slot"), rows.getString("quota_group"), // scope
+                    rows.getString("repository"), rows.getInt("thread"), rows.getString("digest"), rows.getString("fingerprint"));
+            return new Saved(plan, rows.getLong("generation"), rows.getString("seal"), rows.getString("balance"), // checkpoint
+                    rows.getLong("eligible"), rows.getLong("waiting"), rows.getLong("wait_since"), rows.getInt("probes"));
+        }
+    }
+
+    static TaskQueue.@Nullable Claim claim(Connection connection,
+            UUID id,
+            Saved expected,
+            String owner,
+            Instant clock) throws SQLException {
+        long now = clock.toEpochMilli();
+        var saved = read(connection, id);
+        if (!expected.equals(saved) || expected.seal == null || expected.balance == null || expected.eligible > now) {
+            return null;
+        }
+        if (!available(connection, expected.plan.group, now) // Lease and task state are fenced in the same transaction.
+                || !TaskQueue.transition(connection, id, WAITING_QUOTA, null, RUNNING, owner, null, "QUOTA_PROBE_CLAIMED")) {
+            return null;
+        }
+        try (var stmt = sql(connection, """
+                UPDATE quota_task SET generation = generation + 1, probes = probes + 1, waiting = waiting + ?, wait_since = 0
+                WHERE task = ? AND generation = ?
+                """, Long.toString(waited(expected, now)), id.toString(), Long.toString(expected.generation))) {
+            if (stmt.executeUpdate() != 1) {
+                throw new SQLException("quota generation changed");
+            }
+        }
+        hold(connection, id, expected.plan.group);
+        return new TaskQueue.Claim(id, owner, ""); // The consumed assignment is never loaded for a continuation.
+    }
+
+    static void settle(Connection connection,
+            UUID id,
+            TaskQueue.State state,
+            @Nullable Settlement result,
+            Instant clock) throws SQLException {
+        var saved = read(connection, id);
+        if (saved == null) {
+            return;
+        }
+        long now = result == null ? clock.toEpochMilli() : result.now;
+        boolean waiting = state == WAITING_QUOTA;
+        boolean missingCheckpoint = result == null || result.seal == null || result.balance == null;
+        if ((result != null && result.generation != saved.generation) || (waiting && missingCheckpoint)) {
+            throw new SQLException("invalid quota settlement generation or checkpoint");
+        }
+        long providerRetry = result == null ? 0 : result.providerRetryAt;
+        // A lost holder, or an inconclusive probe, never gives the group immediate permission to send.
+        boolean failedProbe = saved.probes > 0 && state != TaskQueue.State.SUCCEEDED;
+        long delay = waiting || state == PAUSED_RECOVERY || failedProbe ? Math.max(now + CADENCE, providerRetry) : 0;
+        try (var stmt = sql(connection, """
+                UPDATE quota_group SET holder = NULL, eligible = max(eligible, CAST(? AS INTEGER)) WHERE name = ? AND holder = ?
+                """, Long.toString(delay), saved.plan.group, id.toString())) {
+            stmt.executeUpdate();
+        }
+        String seal = result == null ? null : result.seal;
+        String balance = result == null ? null : result.balance;
+        var diagnostics = result == null ? null : result.diagnostics;
+        String generation = Long.toString(saved.generation);
+        try (var stmt = sql(connection, """
+                        UPDATE quota_task SET seal = coalesce(?, seal), balance = coalesce(?, balance),
+                          eligible = ?, waiting = waiting + ?, wait_since = ?, diagnostics = coalesce(?, diagnostics),
+                          sealed_generation = coalesce(?, sealed_generation), reported_generation = coalesce(?, reported_generation)
+                        WHERE task = ?
+                        """, seal, balance, // checkpoint
+                Long.toString(waiting ? delay : 0), Long.toString(waited(saved, now)), Long.toString(waiting ? now : 0), // timing
+                diagnostics == null ? null : diagnostics.toString(), seal == null ? null : generation, // availability
+                diagnostics == null ? null : generation, id.toString())) {
+            stmt.executeUpdate();
+        }
+    }
+
+    private static long waited(Saved saved, long now) {
+        return saved.waitSince == 0 ? 0 : Math.max(0, now - saved.waitSince);
+    }
+
+    static @Nullable ObjectNode status(Connection connection, UUID id, Instant clock) throws SQLException {
+        var saved = read(connection, id);
+        if (saved == null) {
+            return null;
+        }
+        long now = clock.toEpochMilli();
+        var doc = JSON
+                .createObjectNode()
+                .put("generation", saved.generation)
+                .put("probeCount", saved.probes)
+                .put("waitingMillis", saved.waiting + waited(saved, now))
+                .put("sealedCheckpoint", saved.seal != null)
+                .put("privateInspection", true);
+        if (saved.eligible > 0) {
+            long eligibility = saved.eligible;
+            String query = "SELECT eligible FROM quota_group WHERE name = ?";
+            try (var stmt = sql(connection, query, saved.plan.group); var rows = stmt.executeQuery()) {
+                if (rows.next()) {
+                    eligibility = Math.max(eligibility, rows.getLong(1));
+                }
+            }
+            doc.put("nextProbeAt", Instant.ofEpochMilli(eligibility).toString());
+        }
+        String details = "SELECT diagnostics, sealed_generation, reported_generation FROM quota_task WHERE task = ?";
+        try (var stmt = sql(connection, details, id.toString()); var rows = stmt.executeQuery()) {
+            if (rows.next()) {
+                var diagnostics = rows.getString(1);
+                long sealed = rows.getLong(2);
+                long reported = rows.getLong(3);
+                if (sealed > 0) {
+                    doc.put("sealedGeneration", sealed);
+                }
+                doc.put("latestAccountingUncertain", reported != saved.generation);
+                if (diagnostics != null) {
+                    var execution = JSON.readTree(diagnostics);
+                    if (!"reserved".equals(execution.path("requestConfidence").stringValue(null))) {
+                        doc.put("latestAccountingUncertain", true);
+                    }
+                    doc.set("execution", execution);
+                }
+            }
+        }
+        return doc;
+    }
+}

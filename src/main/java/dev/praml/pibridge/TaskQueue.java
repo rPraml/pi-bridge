@@ -34,11 +34,20 @@ final class TaskQueue {
     static final int VERIFICATION_OUTPUT_LIMIT = 64 * 1024;
     static final int EXECUTION_PATCH_LIMIT = 1024 * 1024;
     static final int EXECUTION_DIAGNOSTICS_LIMIT = 16 * 1024;
-    private static final int SCHEMA_VERSION = 6;
-    private static final String COLUMNS = "id, retry_of, state, created_at, updated_at";
+    private static final int SCHEMA_VERSION = 7;
+    // Older schemas constrain the coarse execution state. The quota phase extends only INTERRUPTED.
+    private static final String COLUMNS = "id, retry_of, coalesce(quota_phase, state) AS state, created_at, updated_at";
 
     enum State {
-        QUEUED, RUNNING, CANCEL_REQUESTED, SUCCEEDED, FAILED, CANCELLED, INTERRUPTED;
+        QUEUED, RUNNING, CANCEL_REQUESTED, SUCCEEDED, FAILED, CANCELLED, INTERRUPTED, WAITING_QUOTA, PAUSED_RECOVERY;
+
+        @Nullable String quotaPhase() {
+            return this == WAITING_QUOTA || this == PAUSED_RECOVERY ? name() : null;
+        }
+
+        String stored() {
+            return quotaPhase() == null ? name() : INTERRUPTED.name();
+        }
 
         boolean retryable() {
             return this == FAILED || this == CANCELLED || this == INTERRUPTED;
@@ -52,7 +61,7 @@ final class TaskQueue {
     }
 
     record Status(Task task, @Nullable JsonNode result, List<Event> audit, @Nullable String verificationOutput,
-                  @Nullable ExecutionCheckpoint executionCheckpoint) {
+                  @Nullable ExecutionCheckpoint executionCheckpoint, @Nullable JsonNode quota) {
     }
 
     record ExecutionCheckpoint(@Nullable String patchBase64, @Nullable JsonNode diagnostics) {
@@ -72,22 +81,34 @@ final class TaskQueue {
     }
 
     record Outcome(State state, String reason, @Nullable String result, boolean cleanupFailed, @Nullable ByteBuffer verificationOutput,
-                   @Nullable StoredExecutionCheckpoint executionCheckpoint) {
+                   @Nullable StoredExecutionCheckpoint executionCheckpoint, QuotaState.@Nullable Settlement quota) {
+        static Outcome paused(String reason, QuotaState.@Nullable Settlement quota) {
+            return new Outcome(State.PAUSED_RECOVERY, reason, null, false, null, null, quota);
+        }
+
+        static Outcome waiting(QuotaState.Settlement quota) {
+            return new Outcome(State.WAITING_QUOTA, "PROVIDER_QUOTA_EXHAUSTED", null, false, null, null, quota);
+        }
+
+        Outcome withQuota(QuotaState.Settlement settlement) {
+            return new Outcome(state, reason, result, cleanupFailed, verificationOutput, executionCheckpoint, settlement);
+        }
+
         static Outcome success(JsonNode value) {
             byte[] data = JSON.writeValueAsBytes(value);
             if (data.length > RESULT_LIMIT) {
                 return failure("OUTPUT_LIMIT", false);
             }
-            return new Outcome(State.SUCCEEDED, "COMPLETED", new String(data, StandardCharsets.UTF_8), false, null, null);
+            return new Outcome(State.SUCCEEDED, "COMPLETED", new String(data, StandardCharsets.UTF_8), false, null, null, null);
         }
 
         static Outcome failure(String reason, boolean cleanupFailed) {
-            return new Outcome(State.FAILED, reason, null, cleanupFailed, null, null);
+            return new Outcome(State.FAILED, reason, null, cleanupFailed, null, null, null);
         }
 
         static Outcome verificationFailure(String reason, byte[] output) {
             var tail = output.length == 0 ? null : ByteBuffer.wrap(output).asReadOnlyBuffer();
-            return new Outcome(State.FAILED, reason, null, false, tail, null);
+            return new Outcome(State.FAILED, reason, null, false, tail, null, null);
         }
 
         // The caller supplies projected diagnostics, not raw RPC frames or tool output.
@@ -100,7 +121,7 @@ final class TaskQueue {
             String json = boundedDiagnostics(diagnostics);
             // Omit oversized artifacts independently; never store a truncated patch or malformed JSON.
             var checkpoint = snapshot == null && json == null ? null : new StoredExecutionCheckpoint(snapshot, json);
-            return new Outcome(state, reason, result, cleanupFailed, verificationOutput, checkpoint);
+            return new Outcome(state, reason, result, cleanupFailed, verificationOutput, checkpoint, quota);
         }
 
         private static @Nullable String boundedDiagnostics(JsonNode diagnostics) {
@@ -258,7 +279,14 @@ final class TaskQueue {
                                 (state = 'FAILED' AND length(CAST(execution_diagnostics AS BLOB)) <= %d
                                  AND json_valid(execution_diagnostics)))
                             """.formatted(EXECUTION_DIAGNOSTICS_LIMIT));
-                    sql.executeUpdate("PRAGMA user_version = 6");
+                }
+                if (version < 7) {
+                    sql.executeUpdate("""
+                            ALTER TABLE tasks ADD COLUMN quota_phase TEXT CHECK (quota_phase IS NULL OR
+                                (github = 1 AND state = 'INTERRUPTED' AND quota_phase IN ('WAITING_QUOTA','PAUSED_RECOVERY')))
+                            """);
+                    QuotaState.migrate(sql);
+                    sql.executeUpdate("PRAGMA user_version = 7");
                 }
             }
             return null;
@@ -393,7 +421,8 @@ final class TaskQueue {
             var checkpoint = patch == null && diagnostics == null ? null : new ExecutionCheckpoint(patch == null ? null : Base64
                     .getEncoder()
                     .encodeToString(patch), diagnostics == null ? null : JSON.readTree(diagnostics));
-            return new Status(task, data == null ? null : JSON.readTree(data), events, verification, checkpoint);
+            var quota = QuotaState.status(connection, id, Instant.now());
+            return new Status(task, data == null ? null : JSON.readTree(data), events, verification, checkpoint, quota);
         });
     }
 
@@ -401,7 +430,10 @@ final class TaskQueue {
         return transaction(true, connection -> {
             Task task = find(connection, id);
             switch (task.state) {
-                case QUEUED -> change(connection, id, State.QUEUED, null, State.CANCELLED, null, null, "CANCELLED_BEFORE_CLAIM");
+                case QUEUED, WAITING_QUOTA, PAUSED_RECOVERY -> {
+                    change(connection, id, task.state, null, State.CANCELLED, null, null, "CANCELLED_BEFORE_CLAIM");
+                    QuotaState.settle(connection, id, State.CANCELLED, null, Instant.now());
+                }
                 case RUNNING -> {
                     if (publication(connection, id) != null) {
                         return task; // The remote-write fence won; a push or PR may already exist.
@@ -522,13 +554,16 @@ final class TaskQueue {
             String cleanup = outcome.cleanupFailed ? "_CLEANUP_FAILED" : "";
             String cancelReason = "CANCELLED" + cleanup;
             if (transition(connection, claim.id, State.CANCEL_REQUESTED, claim.owner, State.CANCELLED, null, null, cancelReason)) {
+                QuotaState.settle(connection, claim.id, State.CANCELLED, outcome.quota, Instant.now());
                 return true;
             }
-            State state = stopping ? State.INTERRUPTED : outcome.state;
+            boolean resumable = QuotaState.exists(connection, claim.id);
+            State state = stopping ? resumable ? State.PAUSED_RECOVERY : State.INTERRUPTED : outcome.state;
             String reason = (stopping ? "WORKER_STOPPED" : outcome.reason) + cleanup;
             if (!transition(connection, claim.id, State.RUNNING, claim.owner, state, null, stopping ? null : outcome.result, reason)) {
                 return false;
             }
+            QuotaState.settle(connection, claim.id, state, outcome.quota, Instant.now());
             // The RUNNING/owner transition and audit succeeded in this write transaction.
             if (state == State.FAILED && outcome.executionCheckpoint != null) {
                 try (var statement = sql(connection, """
@@ -559,6 +594,10 @@ final class TaskQueue {
      * Called only after obtaining the OS worker lock. Prior execution is uncertain, not a retry.
      */
     void recover() throws SQLException, Refusal {
+        recover(Instant.now());
+    }
+
+    void recover(Instant now) throws SQLException, Refusal {
         transaction(true, connection -> {
             record Abandoned(UUID id, State state, String owner) {
             }
@@ -570,7 +609,12 @@ final class TaskQueue {
                 }
             }
             for (var task : abandoned) {
-                change(connection, task.id, task.state, task.owner, State.INTERRUPTED, null, null, "WORKER_RESTARTED");
+                State next = State.INTERRUPTED;
+                if (QuotaState.exists(connection, task.id) && publication(connection, task.id) == null) {
+                    next = task.state == State.CANCEL_REQUESTED ? State.CANCELLED : State.PAUSED_RECOVERY;
+                }
+                change(connection, task.id, task.state, task.owner, next, null, null, "WORKER_RESTARTED");
+                QuotaState.settle(connection, task.id, next, null, now);
             }
             return null;
         });
@@ -626,7 +670,7 @@ final class TaskQueue {
         }
     }
 
-    private static boolean transition(Connection connection,
+    static boolean transition(Connection connection,
             UUID id,
             State from,
             @Nullable String owner,
@@ -636,9 +680,9 @@ final class TaskQueue {
             String reason) throws SQLException {
         String now = now();
         try (var update = sql(connection, """
-                UPDATE tasks SET state = ?, owner = ?, result = ?, updated_at = ?
-                WHERE id = ? AND state = ? AND owner IS ?
-                """, to.name(), newOwner, result, now, id.toString(), from.name(), owner)) {
+                UPDATE tasks SET state = ?, quota_phase = ?, owner = ?, result = ?, updated_at = ?
+                WHERE id = ? AND state = ? AND quota_phase IS ? AND owner IS ?
+                """, to.stored(), to.quotaPhase(), newOwner, result, now, id.toString(), from.stored(), from.quotaPhase(), owner)) {
             if (update.executeUpdate() == 0) {
                 return false;
             }

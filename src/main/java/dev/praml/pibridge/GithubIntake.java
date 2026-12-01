@@ -162,6 +162,40 @@ final class GithubIntake {
         return batch;
     }
 
+    boolean revalidate(Repository repo,
+            int thread,
+            java.util.UUID task,
+            String digest) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
+        return api.within(SCAN_LIMIT, () -> {
+            var evidence = store.consumed(task, repo.id, thread);
+            var baseline = store.baseline(repo.id);
+            if (baseline == null || evidence.isEmpty() || !digest.equals(GithubStore.Batch
+                    .of(repo.id, thread, evidence.stream().map(Approved::revision).toList())
+                    .digest())) {
+                return false;
+            }
+            var auth = authorization(repo);
+            var issue = api.get(repo.path + "/issues/" + thread);
+            if (integer(issue, "number") != thread || !"open".equals(text(issue, "state"))) {
+                return false;
+            }
+            for (var entry : evidence) {
+                var original = entry.revision();
+                var latest = api.get(repo.path + original.source().path());
+                if (id(latest, "id") != original.source().id() || thread(repo, original
+                        .source()
+                        .kind(), latest) != thread || !original.equals(revision(original.source(), thread, auth, latest)) || !entry
+                        .approval()
+                        .equals(approval(repo, auth, baseline, original, latest))) {
+                    return false;
+                }
+            }
+            verifyObserver(auth);
+            verifyRepository(repo);
+            return true;
+        });
+    }
+
     private void verifyRepository(Repository repo) throws IOException, InterruptedException {
         var current = api.get(repo.path);
         if (id(current, "id") != repo.id || !repo.path.equals("/repos/" + text(current, "full_name"))) {

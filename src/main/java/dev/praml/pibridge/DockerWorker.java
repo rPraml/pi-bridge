@@ -229,7 +229,30 @@ final class DockerWorker {
         return Objects.requireNonNull(budget);
     }
 
-    record Checkout(Path source, String commit, @Nullable Path patch, @Nullable Path ledger, @Nullable List<String> test) {
+    record Resume(QuotaCheckpoint.Attempt attempt, PiExecution.Session session, @Nullable String priorBudget) {
+    }
+
+    record Checkout(Path source, String commit, @Nullable Path patch, @Nullable Path ledger, @Nullable List<String> test,
+                    @Nullable Resume resume) {
+        Checkout(Path source, String commit, @Nullable Path patch, @Nullable Path ledger, @Nullable List<String> test) {
+            this(source, commit, patch, ledger, test, null);
+        }
+    }
+
+    String resumableModel() {
+        if (model == null || !model.matches("openai-codex/[A-Za-z0-9._-]{1,120}")) {
+            throw new InvalidOptions("quota resumption requires an explicit openai-codex model ID");
+        }
+        return model.substring("openai-codex/".length());
+    }
+
+    String resumeFingerprint() {
+        String guards = codingBudget().limits() + "\n" + codingBudget().verification();
+        return GithubStore.hash(String.join("\n", imageId, resumableModel(), network, guards));
+    }
+
+    String scope() {
+        return scope;
     }
 
     JsonNode run(TaskQueue.Claim claim) throws IOException, RpcFailure {
@@ -246,7 +269,10 @@ final class DockerWorker {
             // The in-container active watchdog stops new sends and gets a short
             // chance to exit/export before the hard attach deadline.
             Duration deadline = checkout == null ? timeout : codingBudget().active().plusSeconds(5);
-            return PiExecution.exchange(command("start", "--attach", "--interactive", container.id), deadline, prompt, checkout != null);
+            var resume = checkout == null ? null : checkout.resume();
+            var session = resume == null ? null : resume.session();
+            var attach = command("start", "--attach", "--interactive", container.id);
+            return PiExecution.exchange(attach, deadline, prompt, checkout != null, session);
         }
     }
 
@@ -359,7 +385,18 @@ final class DockerWorker {
         args.addAll(List.of("--log-driver=none", "--user", user, "--workdir", "/workspace", "--network", test ? "none" : network));
         args.addAll(List.of("--cpus=2", "--memory=2g", "--memory-swap=2g", "--pids-limit=128"));
         args.addAll(List.of("--shm-size=32m", "--ulimit", "nofile=1024:1024"));
-        args.addAll(List.of("--tmpfs", tmpfs("/workspace", "512m", true), "--tmpfs", tmpfs("/home/worker", "64m", true)));
+        var resume = checkout == null ? null : checkout.resume();
+        if (resume == null) {
+            args.addAll(List.of("--tmpfs", tmpfs("/workspace", "512m", true)));
+        } else {
+            args.addAll(List.of("--mount", bind(resume.attempt().workspace(), "/workspace", false), "--mount", bind(resume
+                    .attempt()
+                    .sessions(), "/dispatch-sessions", false), "--env", "PI_BRIDGE_DURABLE_SESSION=1"));
+            if (resume.priorBudget() != null) {
+                args.addAll(List.of("--env", "PI_BRIDGE_PREVIOUS_BUDGET=" + resume.priorBudget()));
+            }
+        }
+        args.addAll(List.of("--tmpfs", tmpfs("/home/worker", "64m", true)));
         args.addAll(List.of("--tmpfs", tmpfs("/tmp", "128m", true), "--tmpfs", tmpfs("/pi-agent", "16m", false)));
         if (checkout != null) {
             args.addAll(List.of("--ulimit", "fsize=67108864:67108864", "--mount", bind(checkout.source(), "/dispatch-source", true)));
@@ -388,7 +425,17 @@ final class DockerWorker {
             args.add(checkout.commit());
         }
         args.addAll(List.of("--mode", "rpc"));
-        args.addAll(List.of("--no-session", "--no-extensions", "--no-mcp", "--no-approve", "--offline"));
+        if (resume == null) {
+            args.add("--no-session");
+        } else {
+            args.addAll(List.of("--session-dir", "/dispatch-sessions", "--thinking", "low"));
+            if (resume.session().file() == null) {
+                args.addAll(List.of("--session-id", resume.session().id()));
+            } else {
+                args.addAll(List.of("--session", Objects.requireNonNull(resume.session().file())));
+            }
+        }
+        args.addAll(List.of("--no-extensions", "--no-mcp", "--no-approve", "--offline"));
         args.addAll(List.of("--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files"));
         args.addAll(List.of("--tools", "read,bash,edit,write"));
         if (model != null) {

@@ -32,7 +32,7 @@ final class GithubDispatchTest {
         var log = temp.resolve("dispatch.log");
         var run = new ProcessBuilder(args).redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
-            assertTrue(run.waitFor(210, TimeUnit.SECONDS), "synthetic dispatch timed out");
+            assertTrue(run.waitFor(330, TimeUnit.SECONDS), "synthetic dispatch timed out");
             assertEquals(0, run.exitValue(), () -> read(log));
         } finally {
             if (run.isAlive()) {
