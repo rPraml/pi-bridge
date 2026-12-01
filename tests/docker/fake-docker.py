@@ -147,9 +147,15 @@ match args[0]:
                 sys.exit(7)
             print("SYNTHETIC_SUCCESS_OUTPUT")
             sys.exit(0)
-        assert value("--entrypoint", create) == "/usr/local/bin/pi-bridge-budget-worker"
         offset = create.index("--entrypoint") + 3
-        commit = create[offset + (create[offset] == "--bridge-code-quota-v2")]
+        durable_automatic = create[offset] == "--bridge-code-quota-v2"
+        if durable_automatic:
+            assert value("--entrypoint", create) == "/usr/local/bin/pi-bridge-worker"
+            assert "--session-dir" in create
+            assert any(arg.startswith("PI_BRIDGE_CODEX_ACCOUNT_HASH=") for arg in create)
+        else:
+            assert value("--entrypoint", create) == "/usr/local/bin/pi-bridge-budget-worker"
+        commit = create[offset + durable_automatic]
         if "--session-dir" in create:
             resumable(create, binds, commit)
             sys.exit(0)
