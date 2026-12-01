@@ -102,20 +102,28 @@ final class QuotaStateTest {
 
     @Test
     void unattendedAttemptsHaveAPersistedCeiling() throws Exception {
-        var initial = Objects.requireNonNull(start("shared", START));
+        var initial = Objects.requireNonNull(start("shared", START, true));
+        var supervised = Objects.requireNonNull(start("other", START));
         var id = initial.id();
         exhaust(initial, 1, START, START);
+        exhaust(supervised, 1, START, START);
         for (int i = 1; i <= 3; i++) {
             var due = START.plus(CADENCE.multipliedBy(i));
             queue = new TaskQueue(database);
-            exhaust(Objects.requireNonNull(probe(id, due)), i + 1, due, due);
+            assertNull(nextAutomatic("shared", due.minusMillis(1)));
+            assertNull(nextAutomatic("other", due)); // The loop never takes over a supervised task.
+            assertEquals(id, nextAutomatic("shared", due));
+            var active = Objects.requireNonNull(probe(id, due));
+            assertNull(nextAutomatic("shared", due));
+            exhaust(active, i + 1, due, due);
         }
         var later = START.plus(Duration.ofDays(1));
         queue = new TaskQueue(database);
+        assertNull(nextAutomatic("shared", later));
         assertNull(probe(id, later));
         assertEquals(3, info(id, later).path("probeCount").intValue());
         var saved = saved(id);
-        assertNotNull(queue.transaction(true, c -> QuotaState.claim(c, id, saved, "operator", later, false)));
+        assertNull(queue.transaction(true, c -> QuotaState.claim(c, id, saved, "operator", later, false)));
     }
 
     @Test
@@ -155,7 +163,11 @@ final class QuotaStateTest {
         var running = Objects.requireNonNull(start("shared", START));
         var retry = START.plus(Duration.ofMinutes(49));
         assertEquals(CANCEL_REQUESTED, queue.cancel(running.id()).state());
-        var evidence = JSON.createObjectNode().put("providerFailure", "QUOTA_EXHAUSTED").put("providerStatus", 429);
+        var evidence = JSON
+                .createObjectNode()
+                .put("providerFailure", "QUOTA_EXHAUSTED")
+                .put("providerStatus", 429)
+                .put("providerCode", "usage_limit_reached");
         var settlement = new QuotaState.Settlement(1, null, null, evidence, START.toEpochMilli(), retry.toEpochMilli());
         assertTrue(queue.finish(running, TaskQueue.Outcome.paused("QUOTA", settlement), false));
         assertEquals(CANCELLED, queue.status(running.id()).task().state());
@@ -248,13 +260,22 @@ final class QuotaStateTest {
         return new TaskQueue.Publication(1, "fixture/repo", 7, 2, "main", "a".repeat(40), "b".repeat(40));
     }
 
+    private @Nullable UUID nextAutomatic(String group, Instant now) throws Exception {
+        return queue.transaction(false, c -> QuotaState.nextAutomatic(c, group, now));
+    }
+
     private TaskQueue.@Nullable Claim start(String group, Instant now) throws Exception {
+        return start(group, now, false);
+    }
+
+    private TaskQueue.@Nullable Claim start(String group, Instant now, boolean automatic) throws Exception {
         return queue.transaction(true, c -> {
             if (!QuotaState.available(c, group, now.toEpochMilli())) {
                 return null;
             }
-            var claim = TaskQueue.claimGithub(c, UUID.randomUUID().toString(), "original");
-            QuotaState.start(c, claim.id(), new QuotaState.Plan("/fixture/" + claim.id(), group, "fixture/repo", 7, "digest", "pinned"));
+            var claim = TaskQueue.claimGithub(c, UUID.randomUUID().toString(), "original", automatic);
+            var plan = new QuotaState.Plan("/fixture/" + claim.id(), group, "fixture/repo", 7, "digest", "pinned", automatic);
+            QuotaState.start(c, claim.id(), plan);
             return claim;
         });
     }

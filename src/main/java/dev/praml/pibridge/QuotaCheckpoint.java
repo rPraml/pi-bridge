@@ -114,7 +114,15 @@ final class QuotaCheckpoint {
         }
     }
 
-    private static void checkSlot(Path slot) throws IOException {
+    static Path newSlot(Path root) throws IOException {
+        checkSlot(root);
+        var permissions = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"));
+        var slot = Files.createTempDirectory(root, "dispatch-", permissions);
+        sync(root);
+        return slot;
+    }
+
+    static void checkSlot(Path slot) throws IOException {
         require(slot.isAbsolute() && slot.getParent() != null && slot.equals(slot.normalize()) && slot
                         .toString()
                         .chars()

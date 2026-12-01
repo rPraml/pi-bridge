@@ -70,7 +70,12 @@ final class GithubCli {
                     throw new GithubDispatchLoop.Disabled("automatic dispatch requires a canonical private quota registry (see GITHUB.md)");
                 }
                 var database = new QueueDatabase(Path.of(args[3]));
-                new GithubDispatchLoop(file, snapshot, api, git, docker, registry, group, clock, out, err).run(database);
+                String root = env.get("PI_BRIDGE_QUOTA_ROOT");
+                Path quotaRoot = root == null ? null : Path.of(root);
+                if (snapshot.config().quotaAvailability() && quotaRoot != null) {
+                    QuotaCheckpoint.checkSlot(quotaRoot);
+                }
+                new GithubDispatchLoop(file, snapshot, api, git, docker, registry, group, quotaRoot, clock, out, err).run(database);
                 return 0;
             }
             var database = new QueueDatabase(Path.of(args[3]));
@@ -237,6 +242,10 @@ final class GithubCli {
         if ((!suspended && !active) || (!unattended && !"owner-confirmed".equals(env.get("PI_BRIDGE_QUOTA_RESUME")))) {
             return reportResume(out, initial.task());
         }
+        if (info.path("automaticDispatch").booleanValue(false)) {
+            err.println("pi-bridge: use the original github dispatch scope for automatic quota continuation");
+            return reportResume(out, initial.task());
+        }
         var snapshot = unattended ? GithubConfig.trusted(file) : null;
         if (snapshot != null) {
             if (!snapshot.config().quotaAvailability()) {
@@ -268,7 +277,9 @@ final class GithubCli {
         LocalWorker.GithubGate gate = (q, owner) -> {
             var saved = q.transaction(false, connection -> QuotaState.read(connection, id));
             var state = q.status(id).task().state();
-            if (saved == null || state != TaskQueue.State.WAITING_QUOTA || !QuotaState.due(saved, clock.instant(), unattended)) {
+            if (saved == null || saved
+                    .plan()
+                    .automatic() || state != TaskQueue.State.WAITING_QUOTA || !QuotaState.due(saved, clock.instant(), unattended)) {
                 return null;
             }
             var plan = saved.plan();
@@ -284,8 +295,9 @@ final class GithubCli {
                 GithubDispatch.LocalScope unchanged = () -> {
                     var current = continuationConfig(file, snapshot);
                     var section = selected == null ? null : current.sections().get(selected.section());
-                    if (selected == null || section == null || !plan.fingerprint().equals(dispatch.fingerprint(policy(current,
-                            selected.section(), section, registry)))) {
+                    if (selected == null || section == null || !plan
+                            .fingerprint()
+                            .equals(dispatch.fingerprint(policy(current, selected.section(), section, registry)))) {
                         throw new GithubDispatch.ScopeChanged("quota continuation configuration or Codex account changed");
                     }
                     QuotaRegistry.bind(registry, plan.group(), queueRegistration(database, docker), false);
@@ -297,7 +309,7 @@ final class GithubCli {
                         unchanged.verify();
                         valid = intake.revalidate(selected, plan.thread(), id, plan.digest());
                     }
-                } catch (GithubDispatch.ScopeChanged e) {
+                } catch (GithubDispatch.ScopeChanged | DockerWorker.Failure e) {
                     valid = false;
                 } catch (GithubApi.ApiException e) {
                     if (e.statusCode() != 404) {
@@ -363,7 +375,7 @@ final class GithubCli {
         return GithubStore.hash(docker.scope() + "\n" + database.directory());
     }
 
-    private static String policy(GithubConfig config, GithubIntake.Repository selected, Path registry) {
+    static String policy(GithubConfig config, GithubIntake.Repository selected, Path registry) {
         return policy(config, selected.section(), selected.policy(), registry);
     }
 
@@ -388,7 +400,7 @@ final class GithubCli {
         return Objects.requireNonNull(selected);
     }
 
-    private static GithubIntake.@Nullable Repository findIfPresent(GithubIntake intake,
+    static GithubIntake.@Nullable Repository findIfPresent(GithubIntake intake,
             String repository) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
         return intake.resolve().stream().filter(repo -> repo.configured().equals(repository)).findFirst().orElse(null);
     }

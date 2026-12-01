@@ -244,7 +244,7 @@ final class DockerWorker {
         return Objects.requireNonNull(budget);
     }
 
-    record Resume(QuotaCheckpoint.Attempt attempt, PiExecution.Session session, @Nullable String priorBudget) {
+    record Resume(QuotaCheckpoint.Attempt attempt, PiExecution.Session session, @Nullable String priorBudget, boolean automatic) {
     }
 
     record Checkout(Path source, String commit, @Nullable Path patch, @Nullable Path ledger, @Nullable List<String> test,
@@ -458,6 +458,8 @@ final class DockerWorker {
             args.addAll(List.of("--mount", bind(resume.attempt().workspace(), "/workspace", false), "--mount", bind(resume
                     .attempt()
                     .sessions(), "/dispatch-sessions", false), "--env", "PI_BRIDGE_DURABLE_SESSION=1"));
+            String accountHash = GithubStore.hash(Objects.requireNonNull(resumeAccount));
+            args.addAll(List.of("--env", "PI_BRIDGE_CODEX_ACCOUNT_HASH=" + accountHash));
             if (resume.priorBudget() != null) {
                 args.addAll(List.of("--env", "PI_BRIDGE_PREVIOUS_BUDGET=" + resume.priorBudget()));
             }
@@ -485,8 +487,13 @@ final class DockerWorker {
             args.addAll(List.of("--mount", bind(key, "/credentials/git_key", true)));
             args.addAll(List.of("--mount", bind(knownHosts, "/credentials/known_hosts", true)));
         }
-        String entrypoint = checkout == null ? "/usr/local/bin/pi-bridge-worker" : "/usr/local/bin/pi-bridge-budget-worker";
+        boolean automaticResume = resume != null && resume.automatic();
+        boolean budgetEntrypoint = checkout != null && !automaticResume;
+        String entrypoint = budgetEntrypoint ? "/usr/local/bin/pi-bridge-budget-worker" : "/usr/local/bin/pi-bridge-worker";
         args.addAll(List.of("--entrypoint", entrypoint, imageId));
+        if (automaticResume) {
+            args.add("--bridge-code-quota-v2");
+        }
         if (checkout != null) {
             args.add(checkout.commit());
         }

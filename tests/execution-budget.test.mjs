@@ -15,14 +15,14 @@ const terminal = {type: 'response.completed', response: {status: 'completed'}};
 const defaults = {activeMillis: 600_000, requests: 500, contextReserve: 16384, repeats: 8,
     uncachedTokens: 1e6, cachedTokens: 1e6, cost: 40, repairs: 10, compactions: 8};
 
-function fixture(overrides = {}, previous) {
+function fixture(overrides = {}, previous, accountHash) {
     let now = 0;
     let tree = 'before';
     let saved;
     let sends = 0;
     let id = 0;
     const budget = new ExecutionBudget({...defaults, ...overrides}, {
-        previous, clock: () => now, wallClock: () => epoch, workspace: () => tree,
+        previous, accountHash, clock: () => now, wallClock: () => epoch, workspace: () => tree,
         persist: value => { saved = structuredClone(value); },
     });
     function send({summary = false, usage = sample, body = {turn: id++}, messages = []} = {}) {
@@ -426,6 +426,20 @@ test('pinned production Codex transport admits only a completed probe (offline)'
         const baseline = await stream(fixtureModel, {messages}, {apiKey, transport: 'sse', maxRetries: 0,
             fetch: () => sse(terminal)}).result();
         assert.equal(baseline.stopReason, 'stop', baseline.errorMessage);
+        const wrongAccount = fixture({}, previous, '0'.repeat(64));
+        globalThis.piBridgeBudget = wrongAccount.budget;
+        wrongAccount.budget.primary = 'fixture-session';
+        wrongAccount.budget.reported = new WeakSet();
+        let sendsOnWrongAccount = 0;
+        const blocked = await stream(fixtureModel, {messages}, {
+            apiKey, sessionId: wrongAccount.budget.primary, transport: 'sse',
+            fetch: () => { sendsOnWrongAccount++; return sse(terminal); },
+        }).result();
+        assert.equal(sendsOnWrongAccount, 0);
+        assert.equal(blocked.stopReason, 'error');
+        assert.equal(wrongAccount.saved().stop.reason, 'CODEX_ACCOUNT_CHANGED');
+        assert.equal(wrongAccount.saved().requests, previous.requests);
+
         const metered = {...terminal, response: {...terminal.response, usage: {input_tokens: 30, output_tokens: 4}}};
         for (const [response, expected, failure, stop] of [
             [() => sse(metered), 'stop', null, undefined],

@@ -92,6 +92,7 @@ patch(join(aiDist, 'api/openai-codex-responses.js'), '2ad1b8b3f345b2c913fbc7ba16
                             } });
                             request.duplex = "half";
                             request.redirect = "error";
+                            budget.verifyAccount(sseHeaders.get("chatgpt-account-id"));
                             budget.reserve(ticket, combinedSignal.signal, model, body, normalizedContext);
                             // Keep the probe deadline attached after Pi's headers-only cleanup.
                             request.signal = AbortSignal.any([request.signal, options?.signal, ticket.timeout].filter(Boolean));

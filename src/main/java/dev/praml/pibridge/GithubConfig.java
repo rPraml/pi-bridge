@@ -119,8 +119,8 @@ record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections, bo
             // Parser diagnostics may contain raw YAML snippets; do not attach the cause.
             throw invalid("expected one valid UTF-8 YAML document within parser limits");
         }
-        var top = fields(root, "document", "exclude-users", "github", "automatic-dispatch", "automatic-dispatch-risk-acceptance",
-                "quota-availability", "quota-continuation-fallback");
+        var top = fields(root, "document", "exclude-users", "github", // intake
+                "automatic-dispatch", "automatic-dispatch-risk-acceptance", "quota-availability", "quota-continuation-fallback");
         Set<String> excludedUsers = Set.copyOf(optionalList(top, "exclude-users", USER));
         var sections = new LinkedHashMap<String, Section>();
         var seenRepositories = new HashSet<String>();
@@ -132,8 +132,9 @@ record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections, bo
             throw invalid("automatic-dispatch-risk-acceptance must be disabled or owner-approved");
         }
         var dispatch = top.containsKey("automatic-dispatch") ? dispatch(top.get("automatic-dispatch")) : null;
-        var config = new GithubConfig(excludedUsers, sections, acceptance.equals("owner-approved"), dispatch,
-                optIn(top, "quota-availability", "owner-enabled"), optIn(top, "quota-continuation-fallback", "owner-approved"));
+        boolean availability = optIn(top, "quota-availability", "owner-enabled");
+        boolean fallback = optIn(top, "quota-continuation-fallback", "owner-approved");
+        var config = new GithubConfig(excludedUsers, sections, acceptance.equals("owner-approved"), dispatch, availability, fallback);
         return new Snapshot(config, GithubStore.hash(yaml));
     }
 

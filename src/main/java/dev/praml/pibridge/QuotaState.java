@@ -26,7 +26,10 @@ final class QuotaState {
     private QuotaState() {
     }
 
-    record Plan(String slot, String group, String repository, int thread, String digest, String fingerprint) {
+    record Plan(String slot, String group, String repository, int thread, String digest, String fingerprint, boolean automatic) {
+        Plan(String slot, String group, String repository, int thread, String digest, String fingerprint) {
+            this(slot, group, repository, thread, digest, fingerprint, false);
+        }
     }
 
     record Saved(Plan plan, long generation, @Nullable String seal, @Nullable String balance, long eligible, long waiting, long waitSince,
@@ -55,6 +58,31 @@ final class QuotaState {
                 """);
     }
 
+    static void migrateAutomatic(Statement sql) throws SQLException {
+        sql.executeUpdate("ALTER TABLE quota_task ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0 CHECK (automatic IN (0, 1))");
+    }
+
+    // Only the owning automatic loop may continue its tasks; supervised timers remain independent.
+    static @Nullable UUID nextAutomatic(Connection connection, String group, Instant clock) throws SQLException {
+        long now = clock.toEpochMilli();
+        if (!available(connection, group, now)) {
+            return null;
+        }
+        try (var stmt = connection.prepareStatement("""
+                SELECT q.task FROM quota_task q JOIN tasks t ON t.id = q.task
+                WHERE q.automatic = 1 AND q.quota_group = ? AND q.eligible <= ? AND q.probes < ?
+                  AND t.quota_phase = 'WAITING_QUOTA'
+                ORDER BY q.eligible, q.task LIMIT 1
+                """)) {
+            stmt.setString(1, group);
+            stmt.setLong(2, now);
+            stmt.setInt(3, MAX_UNATTENDED_PROBES);
+            try (var rows = stmt.executeQuery()) {
+                return rows.next() ? UUID.fromString(rows.getString(1)) : null;
+            }
+        }
+    }
+
     static boolean available(Connection connection, String group, long now) throws SQLException {
         try (var stmt = sql(connection, "SELECT eligible, holder FROM quota_group WHERE name = ?", group); var rows = stmt.executeQuery()) {
             return !rows.next() || (rows.getString(2) == null && rows.getLong(1) <= now);
@@ -78,8 +106,10 @@ final class QuotaState {
 
     static void start(Connection connection, UUID id, Plan plan) throws SQLException {
         try (var stmt = sql(connection, """
-                INSERT INTO quota_task(task, slot, quota_group, repository, thread, digest, fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, id.toString(), plan.slot, plan.group, plan.repository, Integer.toString(plan.thread), plan.digest, plan.fingerprint)) {
+                        INSERT INTO quota_task(task, slot, quota_group, repository, thread, digest, fingerprint, automatic)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """, id.toString(), plan.slot, plan.group, plan.repository, Integer.toString(plan.thread), // identity
+                plan.digest, plan.fingerprint, plan.automatic ? "1" : "0")) {
             stmt.executeUpdate();
         }
         hold(connection, id, plan.group);
@@ -106,9 +136,10 @@ final class QuotaState {
                 return null;
             }
             var plan = new Plan(rows.getString("slot"), rows.getString("quota_group"), // scope
-                    rows.getString("repository"), rows.getInt("thread"), rows.getString("digest"), rows.getString("fingerprint"));
+                    rows.getString("repository"), rows.getInt("thread"), rows.getString("digest"), // consumed approval
+                    rows.getString("fingerprint"), rows.getBoolean("automatic"));
             return new Saved(plan, rows.getLong("generation"), rows.getString("seal"), rows.getString("balance"), // checkpoint
-                    rows.getLong("eligible"), rows.getLong("waiting"), rows.getLong("wait_since"), rows.getInt("probes"),
+                    rows.getLong("eligible"), rows.getLong("waiting"), rows.getLong("wait_since"), rows.getInt("probes"), // schedule
                     rows.getLong("sealed_generation"), rows.getLong("reported_generation"));
         }
     }
@@ -118,7 +149,7 @@ final class QuotaState {
     }
 
     static boolean due(Saved saved, Instant now, boolean unattended) {
-        return saved.eligible <= now.toEpochMilli() && (!unattended || unattendedRemaining(saved.probes));
+        return saved.eligible <= now.toEpochMilli() && (unattended ? unattendedRemaining(saved.probes) : !saved.plan.automatic);
     }
 
     static void pause(Connection connection, UUID id, String reason, Instant now) throws SQLException {
@@ -134,12 +165,19 @@ final class QuotaState {
             Instant clock,
             boolean unattended) throws SQLException {
         long now = clock.toEpochMilli();
-        if (!expected.equals(read(connection, id)) || !due(expected, clock, unattended)
-                || !available(connection, expected.plan.group, now) || TaskQueue.publication(connection, id) != null) {
+        if (!due(expected, clock, unattended) || !available(connection, expected.plan.group, now)) {
             return null;
         }
-        if (expected.seal == null || expected.balance == null || expected.sealedGeneration != expected.generation
-                || expected.reportedGeneration != expected.generation) {
+        if (!expected.equals(read(connection, id))) {
+            return null;
+        }
+        if (TaskQueue.publication(connection, id) != null) {
+            pause(connection, id, "RESUME_PUBLICATION_ALREADY_FENCED", clock);
+            return null;
+        }
+        boolean sealed = expected.seal != null && expected.sealedGeneration == expected.generation;
+        boolean accounted = expected.balance != null && expected.reportedGeneration == expected.generation;
+        if (!sealed || !accounted) {
             pause(connection, id, "RESUME_CHECKPOINT_MISSING", clock);
             return null;
         }
@@ -178,7 +216,9 @@ final class QuotaState {
         var evidence = result == null ? null : result.diagnostics;
         boolean confirmedQuota = evidence != null && "QUOTA_EXHAUSTED".equals(evidence
                 .path("providerFailure")
-                .stringValue(null)) && evidence.path("providerStatus").intValue(0) == 429;
+                .stringValue(null)) && evidence.path("providerStatus").intValue(0) == 429 && "usage_limit_reached".equals(evidence
+                .path("providerCode")
+                .stringValue(null));
         // Cancellation does not erase confirmed provider evidence or its shared cooldown.
         boolean failedProbe = saved.probes > 0 && state != TaskQueue.State.SUCCEEDED;
         long delay = waiting || state == PAUSED_RECOVERY || failedProbe || confirmedQuota ? Math.max(now + CADENCE, providerRetry) : 0;
@@ -217,6 +257,7 @@ final class QuotaState {
         var doc = JSON
                 .createObjectNode()
                 .put("generation", saved.generation)
+                .put("automaticDispatch", saved.plan.automatic)
                 .put("probeCount", saved.probes)
                 .put("waitingMillis", saved.waiting + waited(saved, now))
                 .put("sealedCheckpoint", saved.seal != null)

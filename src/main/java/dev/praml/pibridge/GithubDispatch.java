@@ -50,7 +50,6 @@ final class GithubDispatch {
     }
 
     private @Nullable Authority authority;
-    private @Nullable Authority automaticAuthority;
     private @Nullable LocalScope localScope;
     private @Nullable String automaticQuotaGroup;
     private java.time.Clock clock = java.time.Clock.systemUTC();
@@ -66,22 +65,14 @@ final class GithubDispatch {
     }
 
     void automatic(Authority approved, LocalScope unchanged, String quotaGroup, java.time.Clock clock) {
-        this.automaticAuthority = approved;
-        this.localScope = unchanged;
+        continuation(approved, unchanged, clock);
         this.automaticQuotaGroup = quotaGroup;
-        this.clock = clock;
     }
 
-    private void verifyAutomatic(UUID task) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
+    private void verifyAuthority(UUID task) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
         verifyLocal();
-        if (automaticAuthority != null && !automaticAuthority.valid(task)) {
+        if (authority != null && !authority.valid(task)) {
             throw new ScopeChanged("task approval changed or was revoked; use status to inspect the consumed attempt");
-        }
-    }
-
-    private void verifyContinuation(UUID task) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
-        if (localScope == null || authority == null || !authority.valid(task)) {
-            throw new ScopeChanged("continuation approval changed or was revoked; use status to inspect the consumed attempt");
         }
     }
 
@@ -218,16 +209,12 @@ final class GithubDispatch {
                 var identity = new PiExecution.Session(claim.id().toString(), session, docker.resumableModel());
                 patch = attempt.patch();
                 ledger = attempt.ledger();
-                resume = new DockerWorker.Resume(attempt, identity, saved.balance());
+                resume = new DockerWorker.Resume(attempt, identity, saved.balance(), saved.plan().automatic());
             }
-            boolean continuing = saved != null && saved.probes() > 0;
-            if (automaticAuthority != null || continuing) {
+            if (localScope != null) {
                 stage = "GITHUB_LAUNCH_AUTHORIZATION";
                 api.within(API_BUDGET, () -> {
-                    verifyAutomatic(claim.id());
-                    if (continuing) {
-                        verifyContinuation(claim.id());
-                    }
+                    verifyAuthority(claim.id());
                     var pinned = selected.publication(baseCommit, baseCommit);
                     verifyTarget(api, pinned, api.get("/repos/" + pinned.slug()));
                     verifyLocal();
@@ -249,8 +236,10 @@ final class GithubDispatch {
                     var cancelled = TaskQueue.Outcome.failure("GITHUB_CODE_CANCELLED", false);
                     if (saved != null || automaticQuotaGroup != null) {
                         var snapshot = docker.codingBudget().read(ledger, elapsed(codingStarted), elapsed(started));
-                        return saved == null ? withAutomaticCooldown(cancelled, snapshot)
-                                : cancelled.withQuota(settlement(saved, snapshot, null));
+                        if (saved != null) {
+                            return cancelled.withQuota(settlement(saved, snapshot, null));
+                        }
+                        return withAutomaticCooldown(cancelled, snapshot);
                     }
                     throw failure;
                 }
@@ -297,12 +286,9 @@ final class GithubDispatch {
                 return settlement == null ? recorded : recorded.withQuota(settlement);
             }
             stage = "GITHUB_PREFLIGHT";
-            if (authority != null && !authority.valid(claim.id())) {
-                return TaskQueue.Outcome.paused("GITHUB_PUBLICATION_AUTHORIZATION_CHANGED", settlement);
-            }
             var publication = selected.publication(baseCommit, commit);
             api.within(API_BUDGET, () -> {
-                verifyAutomatic(claim.id());
+                verifyAuthority(claim.id());
                 verifyTarget(api, publication, api.get("/repos/" + publication.slug()));
                 if (ref(api, publication.repository(), branch(claim.id())) != null) {
                     throw new IOException("task branch already exists");
@@ -312,7 +298,8 @@ final class GithubDispatch {
             stage = "GITHUB_PUBLICATION_FENCE";
             verifyLocal();
             if (Thread.currentThread().isInterrupted() || !queue.beginPublication(claim, publication)) {
-                return TaskQueue.Outcome.failure("CANCELLED", false);
+                var cancelled = TaskQueue.Outcome.failure("CANCELLED", false);
+                return settlement == null ? cancelled : cancelled.withQuota(settlement);
             }
             stage = "GITHUB_PUSH";
             verifyLocal();
@@ -331,7 +318,8 @@ final class GithubDispatch {
             if (saved != null && !cleanup && e.kind != RpcFailure.Kind.CANCELLED) {
                 return TaskQueue.Outcome.paused(stage + "_" + e.kind.name(), settlement);
             }
-            return TaskQueue.Outcome.failure(stage + "_" + e.kind.name(), cleanup);
+            var outcome = TaskQueue.Outcome.failure(stage + "_" + e.kind.name(), cleanup);
+            return settlement == null ? outcome : outcome.withQuota(settlement);
         } catch (IOException | SQLException | TaskQueue.Refusal | SecurityException e) {
             String detail = switch (e) {
                 case GithubApi.ApiException failure -> " (HTTP " + failure.statusCode() + ")";
@@ -349,7 +337,8 @@ final class GithubDispatch {
             return settlement == null ? outcome : outcome.withQuota(settlement);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return TaskQueue.Outcome.failure(stage + "_INTERRUPTED", PiExecution.reportCleanup(e, err));
+            var outcome = TaskQueue.Outcome.failure(stage + "_INTERRUPTED", PiExecution.reportCleanup(e, err));
+            return settlement == null ? outcome : outcome.withQuota(settlement);
         }
     }
 
@@ -408,7 +397,7 @@ final class GithubDispatch {
     }
 
     private TaskQueue.Outcome withAutomaticCooldown(TaskQueue.Outcome outcome, CodingBudget.Snapshot snapshot) {
-        if (automaticQuotaGroup != null && snapshot.stop() == null && snapshot.settledPrimaryQuota()) {
+        if (automaticQuotaGroup != null && snapshot.confirmedQuota()) {
             var cooldown = QuotaState.Cooldown.confirmed(automaticQuotaGroup, clock.instant(), snapshot.retryAtMillis());
             err.println("pi-bridge: automatic quota group cooling down until " + java.time.Instant.ofEpochMilli(cooldown.eligible()));
             return outcome.withCooldown(cooldown);
@@ -447,10 +436,7 @@ final class GithubDispatch {
 
     private ObjectNode publishPull(TaskQueue.Publication publication,
             UUID task) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
-        verifyAutomatic(task);
-        if (localScope != null && authority != null) {
-            verifyContinuation(task);
-        }
+        verifyAuthority(task);
         verifyTarget(api, publication, api.get("/repos/" + publication.slug()));
         String branch = branch(task);
         if (!publication.commit().equals(ref(api, publication.repository(), branch))) {
@@ -462,7 +448,7 @@ final class GithubDispatch {
                 .put("head", branch)
                 .put("base", publication.base())
                 .put("draft", true)
-                .put("title", (automaticAuthority == null ? "Supervised" : "Approved") + " pi-bridge changes for #" + publication.thread())
+                .put("title", (automaticQuotaGroup == null ? "Supervised" : "Approved") + " pi-bridge changes for #" + publication.thread())
                 .put("body", "Refs #" + publication.thread() + "\n\nVerified in an isolated container. Task: `" + task + "`.");
         verifyLocal();
         var pull = api.post(root + "/pulls", request);

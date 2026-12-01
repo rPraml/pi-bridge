@@ -148,7 +148,8 @@ match args[0]:
             print("SYNTHETIC_SUCCESS_OUTPUT")
             sys.exit(0)
         assert value("--entrypoint", create) == "/usr/local/bin/pi-bridge-budget-worker"
-        commit = create[create.index("--entrypoint") + 3]
+        offset = create.index("--entrypoint") + 3
+        commit = create[offset + (create[offset] == "--bridge-code-quota-v2")]
         if "--session-dir" in create:
             resumable(create, binds, commit)
             sys.exit(0)

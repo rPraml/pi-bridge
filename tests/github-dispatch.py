@@ -483,7 +483,8 @@ def automatic(work, server, env, bridge, image, config, auth, credentials, base,
             return db.execute(sql, params).fetchall()
 
     def task(number):
-        rows = query("SELECT t.id, t.state FROM tasks t JOIN github_revision r ON t.id = r.task WHERE r.source = ?", number)
+        rows = query("SELECT t.id, coalesce(t.quota_phase, t.state) FROM tasks t "
+                     "JOIN github_revision r ON t.id = r.task WHERE r.source = ?", number)
         return rows[0] if rows else (None, None)
 
     processes = []
@@ -651,6 +652,64 @@ def automatic(work, server, env, bridge, image, config, auth, credentials, base,
         until(worker, lambda: query("SELECT pending FROM github_revision WHERE source = 1012") == [(1,)])
         assert task(1012) == (None, None)
         assert len((work / "pushes").read_text().splitlines()) == start_pushes + 4
+        stop(worker)
+
+        # A fresh automatically approved task checkpoints in metadata-only mode. There is no
+        # model-backed check until that separate flag is enabled; never replay the prior terminal task.
+        root = work / "automatic-checkpoints"
+        root.mkdir(mode=0o700)
+        auth.write_text(codex_credentials("fixture"))
+        env.update(PI_BRIDGE_QUOTA_ROOT=str(root), PI_BRIDGE_CODING_BUDGET='{"requests":5}')
+        watch = config.read_text() + "quota-availability: owner-enabled\n"
+        config.write_text(watch)
+        server.fixture_date = formatdate(epoch + 40, usegmt=True)
+        query("UPDATE quota_group SET eligible=1 WHERE name=?", group)
+        worker = launch()
+        until(worker, lambda: query("SELECT since FROM github_automatic") == [(ts(40).replace('+00:00', 'Z'),)])
+        add(1013, "quota fixture ordinary", 41)
+        suspended = state(worker, 1013, "WAITING_QUOTA")
+        initial = get_status(suspended)["quota"]
+        assert initial["automaticDispatch"] and initial["sealedGeneration"] == 1 and initial["probeCount"] == 0
+        assert initial["nextProbeAt"] == initial["execution"]["providerRetryAt"]
+        assert initial["execution"]["observed"]["requests"] == 2
+        slot = Path(query("SELECT slot FROM quota_task WHERE task=?", suspended)[0][0]) / ("task-" + suspended)
+        assert slot.parent.parent == root and (slot / "1" / "workspace" / "effects").read_text() == "first\n"
+
+        def eligible():
+            query("UPDATE quota_task SET eligible=1 WHERE task=?", suspended)
+            query("UPDATE quota_group SET eligible=1 WHERE name=?", group)
+
+        eligible()
+        before = server.gets.count(REPO + "/issues")
+        until(worker, lambda: server.gets.count(REPO + "/issues") > before + 1)
+        assert not (slot / "2").exists()
+        stop(worker)
+        config.write_text(watch + "quota-continuation-fallback: owner-approved\n")
+        worker = launch()
+        until(worker, lambda: query("SELECT sealed_generation FROM quota_task WHERE task=?", suspended) == [(2,)])
+        again = get_status(suspended)["quota"]
+        assert again["probeCount"] == 1 and again["nextProbeAt"] == again["execution"]["providerRetryAt"]
+        assert again["execution"]["observed"]["requests"] == 3 and again["execution"]["observed"]["quotaRejections"] == 2
+        assert (slot / "2" / "workspace" / "effects").read_text() == "first\n"
+        assert len((work / "pushes").read_text().splitlines()) == start_pushes + 4
+        stop(worker)
+        worker = launch()
+        before = server.gets.count(REPO + "/issues")
+        until(worker, lambda: server.gets.count(REPO + "/issues") > before + 1)
+        assert task(1013) == (suspended, "WAITING_QUOTA") and not (slot / "3").exists()
+        eligible()
+        until(worker, lambda: task(1013) == (suspended, "SUCCEEDED"))
+        done = get_status(suspended)
+        assert done["audit"][0]["reason"] == "GITHUB_AUTOMATIC_CLAIM"
+        assert [event["reason"] for event in done["audit"]].count("QUOTA_FALLBACK_CLAIMED") == 2
+        assert done["result"]["threadNotified"] and done["result"]["baseCommit"] == merged
+        q = done["quota"]
+        counts = q["execution"]["observed"]
+        assert q["probeCount"] == 2 and counts["requests"] == 5 and counts["input"] == 180
+        assert counts["activeMillis"] >= again["execution"]["observed"]["activeMillis"]
+        assert (slot / "3" / "workspace" / "effects").read_text() == "first\nsecond\n"
+        assert next((slot / "1" / "sessions").iterdir()).name == next((slot / "3" / "sessions").iterdir()).name
+        assert len((work / "pushes").read_text().splitlines()) == start_pushes + 5
     finally:
         for proc, log in processes:
             if proc.poll() is None:
@@ -658,16 +717,16 @@ def automatic(work, server, env, bridge, image, config, auth, credentials, base,
     print("Automatic GitHub dispatch passed: acceptance and opt-in, exact fresh work, restart, revocation and uncertain writes")
 
 
-def quota_resume(work, server, env, bridge, image, config, queue, auth, base, run_args, setup, status, call, reconcile, synthetic):
+def codex_credentials(account):
     from base64 import b64encode
-    from datetime import datetime
 
-    def credentials(account):
-        token = b64encode(json.dumps({"https://api.openai.com/auth": {"chatgpt_account_id": account}}).encode()).decode()
-        return json.dumps({"openai-codex": {"type": "oauth", "access": "dummy." + token + ".dummy",
-                                            "refresh": "FIXTURE_NOT_A_SECRET", "expires": 4000000000000}})
+    token = b64encode(json.dumps({"https://api.openai.com/auth": {"chatgpt_account_id": account}}).encode()).decode()
+    return json.dumps({"openai-codex": {"type": "oauth", "access": "dummy." + token + ".dummy",
+                                        "refresh": "FIXTURE_NOT_A_SECRET", "expires": 4000000000000}})
 
-    creds = credentials("fixture")
+
+def quota_resume(work, server, env, bridge, image, config, queue, auth, base, run_args, setup, status, call, reconcile, synthetic):
+    creds = codex_credentials("fixture")
     auth.write_text(creds)
     registry = work / "quota-registry"
     registry.mkdir(mode=0o700)
@@ -804,7 +863,7 @@ def quota_resume(work, server, env, bridge, image, config, queue, auth, base, ru
     assert len(server.posts) == before + 2
 
     switched, _ = suspend("switched")
-    auth.write_text(credentials("different-synthetic-account"))
+    auth.write_text(codex_credentials("different-synthetic-account"))
     until_eligible(switched)
     assert resume(switched, expected=1)["state"] == "PAUSED_RECOVERY"
     assert status(switched)["quota"]["probeCount"] == 0
