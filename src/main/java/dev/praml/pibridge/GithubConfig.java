@@ -6,6 +6,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -27,7 +28,7 @@ import org.yaml.snakeyaml.nodes.ScalarNode;
 import org.yaml.snakeyaml.nodes.SequenceNode;
 import org.yaml.snakeyaml.nodes.Tag;
 
-record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections) {
+record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections, boolean riskAccepted, @Nullable Dispatch dispatch) {
     private static final int MAX_BYTES = 64 * 1024;
     private static final int MAX_DEPTH = 8;
     private static final Duration MAX_DURATION = Duration.ofHours(1);
@@ -40,19 +41,65 @@ record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections) {
         sections = Map.copyOf(sections);
     }
 
-    record Section(List<String> repositories, Set<String> users, Set<String> teams, Duration pollInterval, Duration debounce) {
+    GithubConfig(Set<String> excludedUsers, Map<String, Section> sections) {
+        this(excludedUsers, sections, false, null);
+    }
+
+    record Dispatch(String image, String model, List<String> verification, @Nullable String seconds) {
+    }
+
+    record Snapshot(GithubConfig config, String fingerprint) {
+    }
+
+    record Section(List<String> repositories, Set<String> users, Set<String> teams, Duration pollInterval, Duration debounce,
+                   Map<String, String> automaticBases) {
         Section {
             repositories = List.copyOf(repositories);
             users = Set.copyOf(users);
             teams = Set.copyOf(teams);
+            automaticBases = Map.copyOf(automaticBases);
+        }
+
+        Section(List<String> repositories, Set<String> users, Set<String> teams, Duration pollInterval, Duration debounce) {
+            this(repositories, users, teams, pollInterval, debounce, Map.of());
         }
     }
 
     static GithubConfig load(Path file) throws IOException {
-        byte[] bytes;
         try (var input = Files.newInputStream(file)) {
-            bytes = input.readNBytes(MAX_BYTES + 1);
+            return parse(input.readNBytes(MAX_BYTES + 1)).config();
         }
+    }
+
+    static Snapshot trusted(Path file) throws IOException {
+        if (!file.isAbsolute() || !file.equals(file.normalize()) || file.getParent() == null) {
+            throw invalid("automatic dispatch requires an absolute, normalized configuration path");
+        }
+        Object self = Files.getAttribute(Path.of("/proc/self"), "unix:uid");
+        // Walk from root so no untrusted directory can substitute the next path component.
+        Path entry = file.getRoot();
+        for (Path name : file) {
+            entry = entry.resolve(name);
+            var attributes = Files.readAttributes(entry, "unix:mode,uid,nlink", LinkOption.NOFOLLOW_LINKS);
+            if (!(attributes.get("mode") instanceof Integer mode)) {
+                throw invalid("cannot verify automatic dispatch configuration permissions");
+            }
+            Object uid = attributes.get("uid");
+            boolean root = Integer.valueOf(0).equals(uid);
+            boolean leaf = entry.equals(file);
+            boolean writable = (mode & 0022) != 0;
+            if (!(root || self.equals(uid)) || (mode & 0170000) != (leaf ? 0100000 : 0040000) || (leaf && !Integer
+                    .valueOf(1)
+                    .equals(attributes.get("nlink"))) || (writable && (leaf || !root || (mode & 01000) == 0))) {
+                throw invalid("automatic dispatch configuration and its parents must be administrator-controlled (see GITHUB.md)");
+            }
+        }
+        try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            return parse(input.readNBytes(MAX_BYTES + 1));
+        }
+    }
+
+    private static Snapshot parse(byte[] bytes) {
         if (bytes.length > MAX_BYTES) {
             throw invalid("file exceeds 64 KiB");
         }
@@ -63,23 +110,46 @@ record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections) {
         // Compose only: never construct YAML-specified Java objects or flatten merge keys.
         options.setMergeOnCompose(false);
         Node root;
+        String yaml;
         try {
-            String yaml = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+            yaml = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
             root = new Yaml(options).compose(new StringReader(yaml));
         } catch (CharacterCodingException | YAMLException e) {
             // Parser diagnostics may contain raw YAML snippets; do not attach the cause.
             throw invalid("expected one valid UTF-8 YAML document within parser limits");
         }
-        var top = fields(root, "document", "exclude-users", "github");
+        var top = fields(root, "document", "exclude-users", "github", "automatic-dispatch", "automatic-dispatch-risk-acceptance");
         Set<String> excludedUsers = Set.copyOf(optionalList(top, "exclude-users", USER));
         var sections = new LinkedHashMap<String, Section>();
         var seenRepositories = new HashSet<String>();
         mapping(top.get("github"), "github").forEach((name, node) -> sections.put(name, section(node, seenRepositories)));
-        return new GithubConfig(excludedUsers, sections);
+        String riskKey = "automatic-dispatch-risk-acceptance";
+        var risk = top.get(riskKey);
+        String acceptance = risk == null ? "disabled" : scalar(risk, riskKey, Tag.STR);
+        if (!Set.of("disabled", "owner-approved").contains(acceptance)) {
+            throw invalid("automatic-dispatch-risk-acceptance must be disabled or owner-approved");
+        }
+        var dispatch = top.containsKey("automatic-dispatch") ? dispatch(top.get("automatic-dispatch")) : null;
+        var config = new GithubConfig(excludedUsers, sections, acceptance.equals("owner-approved"), dispatch);
+        return new Snapshot(config, GithubStore.hash(yaml));
+    }
+
+    private static Dispatch dispatch(@Nullable Node node) {
+        var settings = fields(node, "automatic-dispatch", "image", "model", "verification-argv", "timeout-seconds");
+        if (!(settings.get("verification-argv") instanceof SequenceNode sequence) || !plain(sequence, Tag.SEQ)) {
+            throw invalid("verification-argv must be a list of strings");
+        }
+        var argv = sequence.getValue().stream().map(arg -> scalar(arg, "verification-argv", Tag.STR)).toList();
+        var timeout = settings.get("timeout-seconds");
+        String seconds = timeout == null ? null : scalar(timeout, "timeout-seconds", Tag.INT);
+        DockerWorker.githubTimeout(seconds);
+        String image = scalar(settings.get("image"), "image", Tag.STR);
+        String model = scalar(settings.get("model"), "model", Tag.STR);
+        return new Dispatch(image, model, GithubDispatch.testArguments(PiRpc.JSON.writeValueAsString(argv)), seconds);
     }
 
     private static Section section(Node node, Set<String> seenRepositories) {
-        var fields = fields(node, "github section", "repositories", "authorization", "poll-interval", "debounce");
+        var fields = fields(node, "github section", "repositories", "authorization", "poll-interval", "debounce", "automatic-dispatch");
         var repositories = slugList(fields.get("repositories"), "repositories", REPOSITORY);
         if (repositories.isEmpty()) {
             throw invalid("repositories must not be empty");
@@ -101,7 +171,19 @@ record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections) {
         }
         var poll = duration(fields, "poll-interval", Duration.ofSeconds(15), false);
         var debounce = duration(fields, "debounce", Duration.ofSeconds(60), true);
-        return new Section(repositories, users, teams, poll, debounce);
+        var bases = new LinkedHashMap<String, String>();
+        if (fields.containsKey("automatic-dispatch")) {
+            mapping(fields.get("automatic-dispatch"), "repository automatic-dispatch").forEach((key, value) -> {
+                String slug = key.toLowerCase(Locale.ROOT);
+                String sha = scalar(value, "reviewed base commit", Tag.STR);
+                if (!StandardCharsets.US_ASCII.newEncoder().canEncode(key) || !repositories.contains(slug) || !GithubGit.SHA
+                        .matcher(sha)
+                        .matches() || bases.putIfAbsent(slug, sha) != null) {
+                    throw invalid("automatic-dispatch requires unique in-section repositories with full reviewed base SHAs");
+                }
+            });
+        }
+        return new Section(repositories, users, teams, poll, debounce, bases);
     }
 
     private static Duration duration(Map<String, Node> fields, String field, Duration fallback, boolean allowZero) {

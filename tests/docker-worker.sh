@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 cd "$(dirname "$0")/.."
-artifact="${1:-target/pi-bridge-0.0.5-SNAPSHOT.jar}"
+artifact="${1:-target/pi-bridge-0.0.6-SNAPSHOT.jar}"
 [[ -f "$artifact" && "$(id -u)" != 0 && "$(id -g)" != 0 ]]
 if [[ "$artifact" == *.jar ]]; then
     bridge_cmd=(java --enable-native-access=ALL-UNNAMED -jar "$artifact")

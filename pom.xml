@@ -11,7 +11,7 @@
     </parent>
     <groupId>dev.praml</groupId>
     <artifactId>pi-bridge</artifactId>
-    <version>0.0.5-SNAPSHOT</version>
+    <version>0.0.6-SNAPSHOT</version>
     <name>pi-bridge</name>
     <url>https://github.com/rPraml/pi-bridge</url>
     <scm>

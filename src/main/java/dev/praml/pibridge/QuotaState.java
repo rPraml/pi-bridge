@@ -59,6 +59,21 @@ final class QuotaState {
         }
     }
 
+    record Cooldown(String group, long eligible) {
+        static Cooldown confirmed(String group, Instant now, long providerRetry) {
+            return new Cooldown(group, Math.max(now.toEpochMilli() + CADENCE, providerRetry));
+        }
+
+        void persist(Connection connection) throws SQLException {
+            try (var stmt = sql(connection, """
+                    INSERT INTO quota_group (name, eligible) VALUES (?, ?)
+                    ON CONFLICT(name) DO UPDATE SET eligible = max(quota_group.eligible, excluded.eligible)
+                    """, group, Long.toString(eligible))) {
+                stmt.executeUpdate();
+            }
+        }
+    }
+
     static void start(Connection connection, UUID id, Plan plan) throws SQLException {
         try (var stmt = sql(connection, """
                 INSERT INTO quota_task(task, slot, quota_group, repository, thread, digest, fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?)

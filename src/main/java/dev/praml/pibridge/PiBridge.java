@@ -5,9 +5,11 @@ import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntSupplier;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.JsonNode;
 
@@ -16,21 +18,22 @@ import static dev.praml.pibridge.PiRpc.JSON;
 public final class PiBridge {
     static final int PROMPT_LIMIT = 16 * 1024;
     private static final String USAGE = """
-            Usage: java -jar pi-bridge-0.0.5-SNAPSHOT.jar state|prompt /absolute/path/to/pi [timeout-seconds]
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar submit /absolute/queue-dir idempotency-key < prompt.txt
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar list /absolute/queue-dir [before-task-id]
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar status /absolute/queue-dir task-id [--verification-output|--execution-checkpoint]
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar cancel /absolute/queue-dir task-id
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar retry /absolute/queue-dir task-id new-idempotency-key
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar worker run /absolute/queue-dir /absolute/pi [timeout-seconds] [concurrency]
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar worker docker /absolute/queue-dir image [timeout-seconds]
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar github poll config.yaml /absolute/queue-dir [--once]
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar github preview config.yaml /absolute/queue-dir owner/repo thread
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar github run config.yaml /absolute/queue-dir owner/repo thread
+            Usage: java -jar pi-bridge-0.0.6-SNAPSHOT.jar state|prompt /absolute/path/to/pi [timeout-seconds]
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar submit /absolute/queue-dir idempotency-key < prompt.txt
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar list /absolute/queue-dir [before-task-id]
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar status /absolute/queue-dir task-id [--verification-output|--execution-checkpoint]
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar cancel /absolute/queue-dir task-id
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar retry /absolute/queue-dir task-id new-idempotency-key
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar worker run /absolute/queue-dir /absolute/pi [timeout-seconds] [concurrency]
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar worker docker /absolute/queue-dir image [timeout-seconds]
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar github poll config.yaml /absolute/queue-dir [--once]
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar github dispatch /absolute/config.yaml /absolute/queue-dir
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar github preview config.yaml /absolute/queue-dir owner/repo thread
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar github run config.yaml /absolute/queue-dir owner/repo thread
                        digest base-sha image [timeout-seconds] test-argv-json
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar github resume config.yaml /absolute/queue-dir task-id
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar github resume config.yaml /absolute/queue-dir task-id
                        base-commit image [seconds] '["test-command","argument"]'
-                   java -jar pi-bridge-0.0.5-SNAPSHOT.jar github reconcile config.yaml /absolute/queue-dir task-id
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar github reconcile config.yaml /absolute/queue-dir task-id
             GitHub resume inspects state unless PI_BRIDGE_QUOTA_RESUME=owner-confirmed (see GITHUB.md).
             Queue commands use SQLite JNI; use --enable-native-access=ALL-UNNAMED before -jar.""";
 
@@ -38,6 +41,13 @@ public final class PiBridge {
     }
 
     public static void main(String[] args) {
+        int exit = withShutdown(args, () -> run(args, System.getenv(), System.in, System.out, System.err));
+        if (exit != 0) {
+            System.exit(exit);
+        }
+    }
+
+    static int withShutdown(String[] args, IntSupplier command) {
         Thread caller = Thread.currentThread();
         var cleaned = new CountDownLatch(1);
         Runtime runtime = Runtime.getRuntime();
@@ -45,16 +55,15 @@ public final class PiBridge {
             caller.interrupt();
             try {
                 boolean docker = args.length > 1 && "worker".equals(args[0]) && "docker".equals(args[1]);
-                boolean github = args.length > 1 && "github".equals(args[0]) && ("run".equals(args[1]) || "resume".equals(args[1]));
+                boolean github = args.length > 1 && "github".equals(args[0]) && List.of("run", "resume", "dispatch").contains(args[1]);
                 cleaned.await(docker || github ? 18 : 6, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }, "pi-bridge-shutdown");
         runtime.addShutdownHook(hook);
-        int exit;
         try {
-            exit = run(args, System.getenv(), System.in, System.out, System.err);
+            return command.getAsInt();
         } finally {
             cleaned.countDown();
             try {
@@ -62,9 +71,6 @@ public final class PiBridge {
             } catch (IllegalStateException ignored) {
                 // A signal already started shutdown. Let the hook wait for cleanup.
             }
-        }
-        if (exit != 0) {
-            System.exit(exit);
         }
     }
 

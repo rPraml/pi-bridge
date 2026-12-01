@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
@@ -64,6 +65,39 @@ class GithubConfigTest {
         assertEquals(Duration.ofMillis(250), section.pollInterval());
         assertEquals(Duration.ofHours(1), section.debounce());
         assertEquals(Set.of(), config.excludedUsers());
+    }
+
+    @Test
+    void automaticScopeIsSeparateAndRequiresAProtectedLocalFile() throws Exception {
+        var defaults = load(VALID);
+        assertFalse(defaults.riskAccepted());
+        assertNull(defaults.dispatch());
+        assertTrue(Objects.requireNonNull(defaults.sections().get(SECTION)).automaticBases().isEmpty());
+
+        String base = "a".repeat(40);
+        String optIn = "    automatic-dispatch: {Org/Repo: " + base + "}\n";
+        String profile = """
+                automatic-dispatch-risk-acceptance: owner-approved
+                automatic-dispatch:
+                  image: reviewed:local
+                  model: openai-codex/test-model
+                  verification-argv: [/usr/bin/env, -u, PI_CODING_AGENT_DIR, mvn, -o, verify]
+                """;
+        var permissions = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
+        Path file = Files.createFile(temp.resolve("trusted.yaml"), permissions);
+        Files.writeString(file, VALID + optIn + profile);
+        var snapshot = GithubDispatchLoop.enabled(file);
+        assertEquals(base, Objects.requireNonNull(snapshot.config().sections().get(SECTION)).automaticBases().get("org/repo"));
+        assertEquals(List.of("/usr/bin/env", "-u", "PI_CODING_AGENT_DIR", "mvn", "-o", "verify"), Objects
+                .requireNonNull(snapshot.config().dispatch())
+                .verification());
+        assertInvalid(VALID + optIn.replace("Org/Repo", "Org/Unlisted") + profile);
+        assertInvalid(VALID + optIn.replace(base, "invalid-base") + profile);
+        assertInvalid(VALID + optIn + profile.replace("owner-approved", "true"));
+        var alias = Files.createSymbolicLink(temp.resolve("alias.yaml"), file);
+        assertThrows(GithubDispatchLoop.Disabled.class, () -> GithubDispatchLoop.enabled(alias));
+        Files.createLink(temp.resolve("shared.yaml"), file);
+        assertThrows(GithubDispatchLoop.Disabled.class, () -> GithubDispatchLoop.enabled(file));
     }
 
     @ParameterizedTest

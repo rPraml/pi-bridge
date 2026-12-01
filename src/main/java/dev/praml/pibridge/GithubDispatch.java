@@ -44,12 +44,40 @@ final class GithubDispatch {
         boolean valid(UUID task) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal;
     }
 
+    @FunctionalInterface
+    interface LocalScope {
+        void verify() throws IOException;
+    }
+
     private @Nullable Authority authority;
+    private @Nullable Authority automaticAuthority;
+    private @Nullable LocalScope localScope;
+    private @Nullable String automaticQuotaGroup;
     private java.time.Clock clock = java.time.Clock.systemUTC();
 
     void resumable(Authority authority, java.time.Clock clock) {
         this.authority = authority;
         this.clock = clock;
+    }
+
+    void automatic(Authority approved, LocalScope unchanged, String quotaGroup, java.time.Clock clock) {
+        this.automaticAuthority = approved;
+        this.localScope = unchanged;
+        this.automaticQuotaGroup = quotaGroup;
+        this.clock = clock;
+    }
+
+    private void verifyAutomatic(UUID task) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
+        verifyLocal();
+        if (automaticAuthority != null && !automaticAuthority.valid(task)) {
+            throw new ScopeChanged("task approval changed or was revoked; use status to inspect the consumed attempt");
+        }
+    }
+
+    private void verifyLocal() throws IOException {
+        if (localScope != null) {
+            localScope.verify();
+        }
     }
 
     String fingerprint(String policy) throws DockerWorker.Failure {
@@ -88,6 +116,10 @@ final class GithubDispatch {
     }
 
     GithubDispatch(GithubApi api, GithubGit git, DockerWorker docker, String baseCommit, String test, PrintStream err) {
+        this(api, git, docker, baseCommit, testArguments(test), err);
+    }
+
+    GithubDispatch(GithubApi api, GithubGit git, DockerWorker docker, String baseCommit, List<String> test, PrintStream err) {
         if (!GithubGit.SHA.matcher(baseCommit).matches()) {
             throw new IllegalArgumentException();
         }
@@ -95,11 +127,11 @@ final class GithubDispatch {
         this.git = git;
         this.docker = docker;
         this.baseCommit = baseCommit;
-        this.test = testArguments(test);
+        this.test = List.copyOf(test);
         this.err = err;
     }
 
-    private static List<String> testArguments(String text) {
+    static List<String> testArguments(String text) {
         if (text.length() > 1024) {
             throw new IllegalArgumentException();
         }
@@ -177,6 +209,16 @@ final class GithubDispatch {
                 ledger = attempt.ledger();
                 resume = new DockerWorker.Resume(attempt, identity, saved.balance());
             }
+            if (automaticAuthority != null) {
+                stage = "GITHUB_LAUNCH_AUTHORIZATION";
+                api.within(API_BUDGET, () -> {
+                    verifyAutomatic(claim.id());
+                    var pinned = selected.publication(baseCommit, baseCommit);
+                    verifyTarget(api, pinned, api.get("/repos/" + pinned.slug()));
+                    verifyLocal();
+                    return null;
+                });
+            }
             stage = "GITHUB_CODE";
             long codingStarted = System.nanoTime();
             JsonNode result;
@@ -185,7 +227,14 @@ final class GithubDispatch {
                 String message = resume != null && resume.priorBudget() != null ? CONTINUATION : CODE_PROMPT + claim.prompt();
                 result = docker.run(claim, message, checkout);
             } catch (RpcFailure failure) {
-                if (failure.kind == CLEANUP || failure.kind == RpcFailure.Kind.CANCELLED || PiExecution.reportCleanup(failure, err)) {
+                if (failure.kind == CLEANUP || PiExecution.reportCleanup(failure, err)) {
+                    throw failure;
+                }
+                if (failure.kind == RpcFailure.Kind.CANCELLED) {
+                    if (automaticQuotaGroup != null) {
+                        var snapshot = docker.codingBudget().read(ledger, elapsed(codingStarted), elapsed(started));
+                        return withAutomaticCooldown(TaskQueue.Outcome.failure("GITHUB_CODE_CANCELLED", false), snapshot);
+                    }
                     throw failure;
                 }
                 if (saved != null && resume != null) {
@@ -208,7 +257,10 @@ final class GithubDispatch {
             err.println("pi-bridge: coding execution " + execution);
             if (snapshot.stop() != null || snapshot.providerFailure() != null || !snapshot.completeAccounting()) {
                 String reason = ledgerReason(snapshot);
-                return saved == null ? partial(patch, reason, execution) : TaskQueue.Outcome.paused(reason, settlement);
+                if (saved != null) {
+                    return TaskQueue.Outcome.paused(reason, settlement);
+                }
+                return withAutomaticCooldown(partial(patch, reason, execution), snapshot);
             }
             if (!"stop".equals(result.path("stopReason").stringValue(null))) {
                 String reason = "GITHUB_CODE_INCOMPLETE";
@@ -233,6 +285,7 @@ final class GithubDispatch {
             }
             var publication = selected.publication(baseCommit, commit);
             api.within(API_BUDGET, () -> {
+                verifyAutomatic(claim.id());
                 verifyTarget(api, publication, api.get("/repos/" + publication.slug()));
                 if (ref(api, publication.repository(), branch(claim.id())) != null) {
                     throw new IOException("task branch already exists");
@@ -240,10 +293,12 @@ final class GithubDispatch {
                 return null;
             });
             stage = "GITHUB_PUBLICATION_FENCE";
-            if (!queue.beginPublication(claim, publication)) {
+            verifyLocal();
+            if (Thread.currentThread().isInterrupted() || !queue.beginPublication(claim, publication)) {
                 return TaskQueue.Outcome.failure("CANCELLED", false);
             }
             stage = "GITHUB_PUSH";
+            verifyLocal();
             git.push(source, publication.slug(), commit, branch(claim.id()));
             stage = "GITHUB_PR";
             var published = api.within(API_BUDGET, () -> publishPull(publication, claim.id()));
@@ -261,8 +316,14 @@ final class GithubDispatch {
             }
             return TaskQueue.Outcome.failure(stage + "_" + e.kind.name(), cleanup);
         } catch (IOException | SQLException | TaskQueue.Refusal | SecurityException e) {
-            String http = e instanceof GithubApi.ApiException failure ? " (HTTP " + failure.statusCode() + ")" : "";
-            err.println("pi-bridge: " + stage + " failed" + http + "; inspect status. If publication started, use github reconcile.");
+            String detail = switch (e) {
+                case GithubApi.ApiException failure -> " (HTTP " + failure.statusCode() + ")";
+                case ScopeChanged changed -> ": " + changed.getMessage();
+                case DockerWorker.Failure dockerFailure -> ": " + dockerFailure.getMessage();
+                case GithubDispatchLoop.Disabled disabled -> ": " + disabled.getMessage();
+                default -> "";
+            };
+            err.println("pi-bridge: " + stage + " failed" + detail + "; inspect status. If publication started, use github reconcile.");
             boolean cleanup = PiExecution.reportCleanup(e, err);
             if (saved != null && !cleanup && !stage.equals("GITHUB_PUSH") && !stage.equals("GITHUB_PR")) {
                 return TaskQueue.Outcome.paused(stage, settlement);
@@ -326,7 +387,16 @@ final class GithubDispatch {
             reason = "GITHUB_CODE_" + failure.kind.name();
         }
         err.println("pi-bridge: " + reason + "; coding execution " + execution);
-        return partial(patch, reason, execution);
+        return withAutomaticCooldown(partial(patch, reason, execution), snapshot);
+    }
+
+    private TaskQueue.Outcome withAutomaticCooldown(TaskQueue.Outcome outcome, CodingBudget.Snapshot snapshot) {
+        if (automaticQuotaGroup != null && snapshot.stop() == null && snapshot.settledPrimaryQuota()) {
+            var cooldown = QuotaState.Cooldown.confirmed(automaticQuotaGroup, clock.instant(), snapshot.retryAtMillis());
+            err.println("pi-bridge: automatic quota group cooling down until " + java.time.Instant.ofEpochMilli(cooldown.eligible()));
+            return outcome.withCooldown(cooldown);
+        }
+        return outcome;
     }
 
     private static String ledgerReason(CodingBudget.Snapshot snapshot) {
@@ -358,7 +428,9 @@ final class GithubDispatch {
         return Math.max(0, (System.nanoTime() - started) / 1_000_000);
     }
 
-    private ObjectNode publishPull(TaskQueue.Publication publication, UUID task) throws IOException, InterruptedException {
+    private ObjectNode publishPull(TaskQueue.Publication publication,
+            UUID task) throws IOException, InterruptedException, SQLException, TaskQueue.Refusal {
+        verifyAutomatic(task);
         verifyTarget(api, publication, api.get("/repos/" + publication.slug()));
         String branch = branch(task);
         if (!publication.commit().equals(ref(api, publication.repository(), branch))) {
@@ -370,8 +442,9 @@ final class GithubDispatch {
                 .put("head", branch)
                 .put("base", publication.base())
                 .put("draft", true)
-                .put("title", "Supervised pi-bridge changes for #" + publication.thread())
+                .put("title", (automaticAuthority == null ? "Supervised" : "Approved") + " pi-bridge changes for #" + publication.thread())
                 .put("body", "Refs #" + publication.thread() + "\n\nVerified in an isolated container. Task: `" + task + "`.");
+        verifyLocal();
         var pull = api.post(root + "/pulls", request);
         long number = pullNumber(pull, publication, branch);
         if (!pull.path("draft").booleanValue(false) || !publication.baseCommit().equals(pull.path("base").path("sha").stringValue(null))) {
@@ -381,6 +454,7 @@ final class GithubDispatch {
         boolean notified = false;
         try {
             verifyObserver(api, publication);
+            verifyLocal();
             var comment = JSON.createObjectNode().put("body", notice(publication, task, number));
             api.post(root + "/issues/" + publication.thread() + "/comments", comment);
             notified = true;

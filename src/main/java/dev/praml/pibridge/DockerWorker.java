@@ -109,6 +109,17 @@ final class DockerWorker {
         return configure(image, env, seconds, executable, true);
     }
 
+    static DockerWorker githubAutomatic(GithubConfig.Dispatch profile, Map<String, String> env, Path executable) {
+        var workerEnv = new java.util.HashMap<>(env);
+        workerEnv.put("PI_BRIDGE_DOCKER_MODEL", profile.model());
+        var docker = github(profile.image(), workerEnv, profile.seconds(), executable);
+        var limits = docker.codingBudget();
+        if (limits.active().compareTo(docker.timeout) > 0 || limits.verification().compareTo(docker.timeout) > 0) {
+            throw new InvalidOptions("automatic dispatch budget deadlines may not exceed local timeout-seconds");
+        }
+        return docker;
+    }
+
     private static DockerWorker configure(String image,
             Map<String, String> env,
             @Nullable String seconds,
@@ -248,6 +259,29 @@ final class DockerWorker {
             throw new InvalidOptions("quota resumption requires an explicit openai-codex model ID");
         }
         return model.substring("openai-codex/".length());
+    }
+
+    String automaticFingerprint() throws IOException {
+        verifyCredentials();
+        var credential = Files.readAttributes(auth, "unix:ino,dev,ctime", java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        var endpoint = Files.readAttributes(socket, "unix:ino,dev", java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        return GithubStore.hash(PiRpc.JSON
+                .createArrayNode()
+                .add(scope)
+                .add(imageId)
+                .add(user)
+                .add(network)
+                .add(model)
+                .add(auth.toString())
+                .add(Objects.requireNonNull(credential.get("ino")).toString())
+                .add(Objects.requireNonNull(credential.get("dev")).toString())
+                .add(Objects.requireNonNull(credential.get("ctime")).toString())
+                .add(socket.toString())
+                .add(Objects.requireNonNull(endpoint.get("ino")).toString())
+                .add(Objects.requireNonNull(endpoint.get("dev")).toString())
+                .add(codingBudget().limits().toString())
+                .add(codingBudget().verification().toString())
+                .toString());
     }
 
     String resumeFingerprint() throws Failure {
