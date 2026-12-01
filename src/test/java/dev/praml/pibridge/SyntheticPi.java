@@ -56,6 +56,11 @@ public final class SyntheticPi {
                     System.err.print(MARKER);
                     response(first, JSON.createObjectNode().put("isStreaming", false).put("model", MARKER));
                 }
+                case "silent-stats" -> {
+                    require("get_session_stats".equals(first.path("type").stringValue()));
+                    require(in.readLine() == null); // No reply; the bridge must proceed to EOF anyway.
+                    return;
+                }
                 case "reverse" -> {
                     var second = read(in);
                     emit("{\"type\":\"agent_start\"}");

@@ -109,24 +109,46 @@ final class GithubDispatch {
     TaskQueue.Outcome execute(TaskQueue queue, TaskQueue.Claim claim) {
         String stage = "GITHUB_FETCH";
         var selected = Objects.requireNonNull(target);
-        try (var scratch = new PiExecution.Scratch()) {
+        long started = System.nanoTime();
+        try (var scratch = new PiExecution.Scratch("pi-bridge-" + claim.id() + "-")) {
             var source = git.fetch(scratch.path, selected.slug, selected.base, baseCommit);
             var privateFile = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
             var patch = Files.createFile(scratch.path.resolve("result.patch"), privateFile);
+            var ledger = Files.createFile(scratch.path.resolve("budget.json"), privateFile);
             stage = "GITHUB_CODE";
-            var result = docker.run(claim, CODE_PROMPT + claim.prompt(), new DockerWorker.Checkout(source, baseCommit, patch, null));
+            long codingStarted = System.nanoTime();
+            JsonNode result;
+            try {
+                var checkout = new DockerWorker.Checkout(source, baseCommit, patch, ledger, null);
+                result = docker.run(claim, CODE_PROMPT + claim.prompt(), checkout);
+            } catch (RpcFailure failure) {
+                if (failure.kind == CLEANUP || failure.kind == RpcFailure.Kind.CANCELLED || PiExecution.reportCleanup(failure, err)) {
+                    throw failure;
+                }
+                return codingFailure(patch, ledger, codingStarted, started, failure);
+            }
+            var snapshot = docker.codingBudget().read(ledger, elapsed(codingStarted), elapsed(started));
+            var execution = snapshot.diagnostics();
             var codingRpc = result.path("codingRpc");
-            err.println("pi-bridge: coding RPC " + codingRpc);
+            execution.set("codingRpc", codingRpc);
+            err.println("pi-bridge: coding execution " + execution);
+            if (snapshot.stop() != null || snapshot.providerFailure() != null || !snapshot.completeAccounting()) {
+                return partial(patch, ledgerReason(snapshot), execution);
+            }
             if (!"stop".equals(result.path("stopReason").stringValue(null))) {
-                return TaskQueue.Outcome.failure("GITHUB_CODE_INCOMPLETE", false);
+                return partial(patch, "GITHUB_CODE_INCOMPLETE", execution);
             }
             stage = "GITHUB_PATCH";
             String commit = git.candidate(source, patch, baseCommit, selected.thread);
             stage = "GITHUB_TEST";
-            var failed = docker.test(claim, new DockerWorker.Checkout(source, commit, null, test));
+            long verifyingStarted = System.nanoTime();
+            var failed = docker.test(claim, new DockerWorker.Checkout(source, commit, null, null, test));
+            execution.put("verificationStageMillis", elapsed(verifyingStarted));
+            err.println("pi-bridge: verification stage " + execution.path("verificationStageMillis") + " ms");
             if (failed != null) {
                 err.println("pi-bridge: verification failed; use status with --verification-output to inspect local diagnostics");
-                return failed;
+                execution.put("elapsedMillis", elapsed(started));
+                return failed.withExecutionCheckpoint(readPatch(patch), execution);
             }
             stage = "GITHUB_PREFLIGHT";
             var publication = selected.publication(baseCommit, commit);
@@ -146,6 +168,8 @@ final class GithubDispatch {
             stage = "GITHUB_PR";
             var published = api.within(API_BUDGET, () -> publishPull(publication, claim.id()));
             published.set("codingRpc", codingRpc);
+            execution.put("elapsedMillis", elapsed(started));
+            published.set("execution", execution);
             return TaskQueue.Outcome.success(published);
         } catch (RpcFailure e) {
             String diagnostics = e.rpcDiagnostics == null ? "" : "; coding RPC " + e.rpcDiagnostics;
@@ -160,6 +184,55 @@ final class GithubDispatch {
             Thread.currentThread().interrupt();
             return TaskQueue.Outcome.failure(stage + "_INTERRUPTED", PiExecution.reportCleanup(e, err));
         }
+    }
+
+    private TaskQueue.Outcome codingFailure(Path patch,
+            Path ledger,
+            long codingStarted,
+            long started,
+            RpcFailure failure) throws IOException {
+        var snapshot = docker.codingBudget().read(ledger, elapsed(codingStarted), elapsed(started));
+        var execution = snapshot.diagnostics();
+        if (failure.rpcDiagnostics != null) {
+            execution.set("codingRpc", failure.rpcDiagnostics);
+        }
+        String reason;
+        if (snapshot.stop() != null || snapshot.providerFailure() != null) {
+            reason = ledgerReason(snapshot);
+        } else {
+            reason = "GITHUB_CODE_" + failure.kind.name();
+        }
+        err.println("pi-bridge: " + reason + "; coding execution " + execution);
+        return partial(patch, reason, execution);
+    }
+
+    private static String ledgerReason(CodingBudget.Snapshot snapshot) {
+        if (snapshot.stop() == CodingBudget.Stop.UNSUPPORTED_TRANSPORT) {
+            return "GITHUB_CODE_UNSUPPORTED_TRANSPORT";
+        }
+        if (snapshot.stop() != null) {
+            return "GITHUB_CODE_BUDGET_" + snapshot.stop().name();
+        }
+        if (snapshot.providerFailure() != null) {
+            return "GITHUB_CODE_PROVIDER_" + snapshot.providerFailure().name();
+        }
+        return "GITHUB_CODE_BUDGET_TELEMETRY";
+    }
+
+    private static TaskQueue.Outcome partial(Path patch, String reason, ObjectNode diagnostics) throws IOException {
+        return TaskQueue.Outcome.executionFailure(reason, false, readPatch(patch), diagnostics);
+    }
+
+    private static byte @Nullable [] readPatch(Path patch) throws IOException {
+        // Only read the bounded, pre-created bind inode after confirmed container removal.
+        try (var in = Files.newInputStream(patch)) {
+            byte[] data = in.readNBytes(TaskQueue.EXECUTION_PATCH_LIMIT + 1);
+            return data.length == 0 || data.length > TaskQueue.EXECUTION_PATCH_LIMIT ? null : data;
+        }
+    }
+
+    private static long elapsed(long started) {
+        return Math.max(0, (System.nanoTime() - started) / 1_000_000);
     }
 
     private ObjectNode publishPull(TaskQueue.Publication publication, UUID task) throws IOException, InterruptedException {

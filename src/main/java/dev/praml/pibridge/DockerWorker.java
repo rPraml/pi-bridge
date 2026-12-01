@@ -58,6 +58,7 @@ final class DockerWorker {
     private final Path socket;
     private final String image;
     private final Duration timeout;
+    private final @Nullable CodingBudget budget;
     private final Path auth;
     private final @Nullable Path key;
     private final @Nullable Path knownHosts;
@@ -78,11 +79,13 @@ final class DockerWorker {
             @Nullable Path knownHosts,
             @Nullable String model,
             String network,
-            boolean github) {
+            boolean github,
+            @Nullable CodingBudget budget) {
         this.executable = executable;
         this.socket = socket;
         this.image = image;
         this.timeout = timeout;
+        this.budget = budget;
         this.auth = auth;
         this.key = key;
         this.knownHosts = knownHosts;
@@ -136,7 +139,8 @@ final class DockerWorker {
         Path keyPath = sshKey == null ? null : absolute("PI_BRIDGE_DOCKER_SSH_KEY", sshKey);
         Path hostsPath = hosts == null ? null : absolute("PI_BRIDGE_DOCKER_KNOWN_HOSTS", hosts);
         Duration timeout = github ? githubTimeout(seconds) : localTimeout(Objects.requireNonNull(seconds));
-        return new DockerWorker(executable, socket, image, timeout, auth, keyPath, hostsPath, model, network, github);
+        var budget = github ? CodingBudget.configure(env, timeout) : null;
+        return new DockerWorker(executable, socket, image, timeout, auth, keyPath, hostsPath, model, network, github, budget);
     }
 
     private static Duration localTimeout(String seconds) {
@@ -221,7 +225,11 @@ final class DockerWorker {
         nextSweep = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
     }
 
-    record Checkout(Path source, String commit, @Nullable Path patch, @Nullable List<String> test) {
+    CodingBudget codingBudget() {
+        return Objects.requireNonNull(budget);
+    }
+
+    record Checkout(Path source, String commit, @Nullable Path patch, @Nullable Path ledger, @Nullable List<String> test) {
     }
 
     JsonNode run(TaskQueue.Claim claim) throws IOException, RpcFailure {
@@ -235,7 +243,10 @@ final class DockerWorker {
         }
         String name = "pibridge-" + scope + "-" + claim.id();
         try (var container = new Container(name, checkout)) {
-            return PiExecution.exchange(command("start", "--attach", "--interactive", container.id), timeout, prompt, checkout != null);
+            // The in-container active watchdog stops new sends and gets a short
+            // chance to exit/export before the hard attach deadline.
+            Duration deadline = checkout == null ? timeout : codingBudget().active().plusSeconds(5);
+            return PiExecution.exchange(command("start", "--attach", "--interactive", container.id), deadline, prompt, checkout != null);
         }
     }
 
@@ -245,7 +256,7 @@ final class DockerWorker {
         }
         String name = "pibridge-" + scope + "-" + claim.id() + "-test";
         try (var container = new Container(name, checkout)) {
-            long deadline = System.nanoTime() + timeout.toNanos();
+            long deadline = System.nanoTime() + codingBudget().verification().toNanos();
             var process = command("start", "--attach", container.id)
                     .redirectInput(ProcessBuilder.Redirect.from(Path.of("/dev/null").toFile()))
                     .redirectErrorStream(true)
@@ -360,6 +371,8 @@ final class DockerWorker {
                 return args;
             }
             args.addAll(List.of("--mount", bind(Objects.requireNonNull(checkout.patch()), "/dispatch.patch", false)));
+            args.addAll(List.of("--mount", bind(Objects.requireNonNull(checkout.ledger()), "/dispatch-budget", false)));
+            args.addAll(List.of("--env", "PI_BRIDGE_CODING_LIMITS=" + codingBudget().limits()));
             args.addAll(List.of("--mount", bind(auth, "/dispatch-auth.json", true)));
         } else {
             args.addAll(List.of("--mount", "type=volume,source=pibridge-cache-" + scope + ",target=/cache"));
@@ -369,9 +382,10 @@ final class DockerWorker {
             args.addAll(List.of("--mount", bind(key, "/credentials/git_key", true)));
             args.addAll(List.of("--mount", bind(knownHosts, "/credentials/known_hosts", true)));
         }
-        args.addAll(List.of("--entrypoint", "/usr/local/bin/pi-bridge-worker", imageId));
+        String entrypoint = checkout == null ? "/usr/local/bin/pi-bridge-worker" : "/usr/local/bin/pi-bridge-budget-worker";
+        args.addAll(List.of("--entrypoint", entrypoint, imageId));
         if (checkout != null) {
-            args.addAll(List.of("--bridge-code", checkout.commit()));
+            args.add(checkout.commit());
         }
         args.addAll(List.of("--mode", "rpc"));
         args.addAll(List.of("--no-session", "--no-extensions", "--no-mcp", "--no-approve", "--offline"));

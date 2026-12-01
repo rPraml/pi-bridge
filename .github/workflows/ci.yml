@@ -27,6 +27,7 @@ jobs:
           java-version: '25'
           cache: maven
           overwrite-settings: false
+      - run: node --test tests/execution-budget.test.mjs
       - run: mvn -B -ntp clean verify
       - name: Docker worker and GitHub dispatch (synthetic credentials)
         run: timeout 8m bash tests/docker-worker.sh

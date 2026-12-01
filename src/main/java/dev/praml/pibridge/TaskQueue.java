@@ -1,6 +1,8 @@
 package dev.praml.pibridge;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.Serial;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -10,12 +12,14 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import org.jspecify.annotations.Nullable;
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 
 import static dev.praml.pibridge.PiRpc.JSON;
@@ -28,7 +32,9 @@ final class TaskQueue {
     static final int PAGE_SIZE = 100;
     static final int RESULT_LIMIT = 256 * 1024;
     static final int VERIFICATION_OUTPUT_LIMIT = 64 * 1024;
-    private static final int SCHEMA_VERSION = 5;
+    static final int EXECUTION_PATCH_LIMIT = 1024 * 1024;
+    static final int EXECUTION_DIAGNOSTICS_LIMIT = 16 * 1024;
+    private static final int SCHEMA_VERSION = 6;
     private static final String COLUMNS = "id, retry_of, state, created_at, updated_at";
 
     enum State {
@@ -45,28 +51,87 @@ final class TaskQueue {
     record Event(@Nullable State from, State to, String reason, String at) {
     }
 
-    record Status(Task task, @Nullable JsonNode result, List<Event> audit, @Nullable String verificationOutput) {
+    record Status(Task task, @Nullable JsonNode result, List<Event> audit, @Nullable String verificationOutput,
+                  @Nullable ExecutionCheckpoint executionCheckpoint) {
+    }
+
+    record ExecutionCheckpoint(@Nullable String patchBase64, @Nullable JsonNode diagnostics) {
+    }
+
+    private static final class StoredExecutionCheckpoint {
+        final byte @Nullable [] patch;
+        final @Nullable String diagnostics;
+
+        StoredExecutionCheckpoint(byte @Nullable [] patch, @Nullable String diagnostics) {
+            this.patch = patch;
+            this.diagnostics = diagnostics;
+        }
     }
 
     record Claim(UUID id, String owner, String prompt) {
     }
 
-    record Outcome(State state, String reason, @Nullable String result, boolean cleanupFailed, @Nullable ByteBuffer verificationOutput) {
+    record Outcome(State state, String reason, @Nullable String result, boolean cleanupFailed, @Nullable ByteBuffer verificationOutput,
+                   @Nullable StoredExecutionCheckpoint executionCheckpoint) {
         static Outcome success(JsonNode value) {
             byte[] data = JSON.writeValueAsBytes(value);
             if (data.length > RESULT_LIMIT) {
                 return failure("OUTPUT_LIMIT", false);
             }
-            return new Outcome(State.SUCCEEDED, "COMPLETED", new String(data, StandardCharsets.UTF_8), false, null);
+            return new Outcome(State.SUCCEEDED, "COMPLETED", new String(data, StandardCharsets.UTF_8), false, null, null);
         }
 
         static Outcome failure(String reason, boolean cleanupFailed) {
-            return new Outcome(State.FAILED, reason, null, cleanupFailed, null);
+            return new Outcome(State.FAILED, reason, null, cleanupFailed, null, null);
         }
 
         static Outcome verificationFailure(String reason, byte[] output) {
             var tail = output.length == 0 ? null : ByteBuffer.wrap(output).asReadOnlyBuffer();
-            return new Outcome(State.FAILED, reason, null, false, tail);
+            return new Outcome(State.FAILED, reason, null, false, tail, null);
+        }
+
+        // The caller supplies projected diagnostics, not raw RPC frames or tool output.
+        static Outcome executionFailure(String reason, boolean cleanupFailed, byte @Nullable [] patch, JsonNode diagnostics) {
+            return failure(reason, cleanupFailed).withExecutionCheckpoint(patch, diagnostics);
+        }
+
+        Outcome withExecutionCheckpoint(byte @Nullable [] patch, JsonNode diagnostics) {
+            byte @Nullable [] snapshot = patch != null && patch.length <= EXECUTION_PATCH_LIMIT ? patch.clone() : null;
+            String json = boundedDiagnostics(diagnostics);
+            // Omit oversized artifacts independently; never store a truncated patch or malformed JSON.
+            var checkpoint = snapshot == null && json == null ? null : new StoredExecutionCheckpoint(snapshot, json);
+            return new Outcome(state, reason, result, cleanupFailed, verificationOutput, checkpoint);
+        }
+
+        private static @Nullable String boundedDiagnostics(JsonNode diagnostics) {
+            var bytes = new ByteArrayOutputStream();
+            var limited = new OutputStream() {
+                @Override
+                public void write(int value) throws IOException {
+                    checkLength(1);
+                    bytes.write(value);
+                }
+
+                @Override
+                public void write(byte[] buffer, int offset, int length) throws IOException {
+                    checkLength(length);
+                    bytes.write(buffer, offset, length);
+                }
+
+                private void checkLength(int length) throws IOException {
+                    if (length > EXECUTION_DIAGNOSTICS_LIMIT - bytes.size()) {
+                        throw new IOException("execution diagnostics exceed byte limit");
+                    }
+                }
+            };
+            try {
+                JSON.writeValue(limited, diagnostics);
+                String json = bytes.toString(StandardCharsets.UTF_8);
+                JSON.readTree(json); // Also enforce the reader's depth limit before persisting.
+                return json;
+            } catch (JacksonException e) {
+                return null;
+            }
         }
     }
 
@@ -119,6 +184,9 @@ final class TaskQueue {
                     rows.next();
                     version = rows.getInt(1);
                 }
+                if (version < 0 || version > SCHEMA_VERSION) {
+                    throw Refusal.Kind.SCHEMA.error();
+                }
                 if (version == 0) {
                     // Migration 0 -> 1. No IF NOT EXISTS: incompatible partial schemas must fail closed.
                     sql.executeUpdate("""
@@ -149,7 +217,7 @@ final class TaskQueue {
                             """);
                     sql.executeUpdate("CREATE INDEX audit_task ON audit(task_id, event_id)");
                 }
-                if (version <= 1 && version >= 0) {
+                if (version < 2) {
                     sql.executeUpdate("""
                             CREATE TABLE docker_worker (
                                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -159,10 +227,10 @@ final class TaskQueue {
                             ) STRICT
                             """);
                 }
-                if (version >= 0 && version < 3) {
+                if (version < 3) {
                     GithubStore.migrate(sql);
                 }
-                if (version >= 0 && version < 4) {
+                if (version < 4) {
                     sql.executeUpdate("""
                             CREATE TABLE github_publication (
                                 task_id TEXT NOT NULL PRIMARY KEY REFERENCES tasks(id),
@@ -171,15 +239,26 @@ final class TaskQueue {
                             ) STRICT
                             """);
                 }
-                if (version >= 0 && version < 5) {
+                if (version < 5) {
                     sql.executeUpdate("""
                             ALTER TABLE tasks ADD COLUMN verification_output BLOB
                             CHECK (verification_output IS NULL OR
                                 (github = 1 AND state = 'FAILED' AND length(verification_output) <= %d))
                             """.formatted(VERIFICATION_OUTPUT_LIMIT));
-                    sql.executeUpdate("PRAGMA user_version = 5");
-                } else if (version != SCHEMA_VERSION) {
-                    throw Refusal.Kind.SCHEMA.error();
+                }
+                if (version < 6) {
+                    sql.executeUpdate("""
+                            ALTER TABLE tasks ADD COLUMN execution_patch BLOB
+                            CHECK (execution_patch IS NULL OR
+                                (state = 'FAILED' AND length(execution_patch) <= %d))
+                            """.formatted(EXECUTION_PATCH_LIMIT));
+                    sql.executeUpdate("""
+                            ALTER TABLE tasks ADD COLUMN execution_diagnostics TEXT
+                            CHECK (execution_diagnostics IS NULL OR
+                                (state = 'FAILED' AND length(CAST(execution_diagnostics AS BLOB)) <= %d
+                                 AND json_valid(execution_diagnostics)))
+                            """.formatted(EXECUTION_DIAGNOSTICS_LIMIT));
+                    sql.executeUpdate("PRAGMA user_version = 6");
                 }
             }
             return null;
@@ -271,11 +350,23 @@ final class TaskQueue {
     }
 
     Status status(UUID id, boolean showVerificationOutput) throws SQLException, Refusal {
+        return status(id, showVerificationOutput, false);
+    }
+
+    Status status(UUID id, boolean showVerificationOutput, boolean showExecutionCheckpoint) throws SQLException, Refusal {
         return transaction(false, connection -> {
             Task task;
             @Nullable String data;
             byte @Nullable [] output;
-            String fields = showVerificationOutput ? ", result, verification_output" : ", result";
+            byte @Nullable [] patch = null;
+            @Nullable String diagnostics = null;
+            String fields = ", result";
+            if (showVerificationOutput) {
+                fields += ", verification_output";
+            }
+            if (showExecutionCheckpoint) {
+                fields += ", execution_patch, execution_diagnostics";
+            }
             String details = "SELECT " + COLUMNS + fields + " FROM tasks WHERE id = ?";
             try (var query = sql(connection, details, id.toString()); var rows = query.executeQuery()) {
                 if (!rows.next()) {
@@ -284,6 +375,10 @@ final class TaskQueue {
                 task = task(rows);
                 data = rows.getString("result");
                 output = showVerificationOutput ? rows.getBytes("verification_output") : null;
+                if (showExecutionCheckpoint) {
+                    patch = rows.getBytes("execution_patch");
+                    diagnostics = rows.getString("execution_diagnostics");
+                }
             }
             var events = new ArrayList<Event>();
             String history = "SELECT from_state, to_state, reason, at FROM audit WHERE task_id = ? ORDER BY event_id";
@@ -295,7 +390,10 @@ final class TaskQueue {
                 }
             }
             String verification = output == null ? null : new String(output, StandardCharsets.UTF_8);
-            return new Status(task, data == null ? null : JSON.readTree(data), events, verification);
+            var checkpoint = patch == null && diagnostics == null ? null : new ExecutionCheckpoint(patch == null ? null : Base64
+                    .getEncoder()
+                    .encodeToString(patch), diagnostics == null ? null : JSON.readTree(diagnostics));
+            return new Status(task, data == null ? null : JSON.readTree(data), events, verification, checkpoint);
         });
     }
 
@@ -430,6 +528,18 @@ final class TaskQueue {
             String reason = (stopping ? "WORKER_STOPPED" : outcome.reason) + cleanup;
             if (!transition(connection, claim.id, State.RUNNING, claim.owner, state, null, stopping ? null : outcome.result, reason)) {
                 return false;
+            }
+            // The RUNNING/owner transition and audit succeeded in this write transaction.
+            if (state == State.FAILED && outcome.executionCheckpoint != null) {
+                try (var statement = sql(connection, """
+                        UPDATE tasks SET execution_diagnostics = ?, execution_patch = ? WHERE id = ?
+                        """, outcome.executionCheckpoint.diagnostics)) {
+                    statement.setBytes(2, outcome.executionCheckpoint.patch);
+                    statement.setString(3, claim.id.toString());
+                    if (statement.executeUpdate() != 1) {
+                        throw new SQLException("could not save execution checkpoint");
+                    }
+                }
             }
             if (state == State.FAILED && outcome.verificationOutput != null) {
                 try (var statement = connection.prepareStatement("UPDATE tasks SET verification_output = ? WHERE id = ?")) {

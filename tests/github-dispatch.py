@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the full supervised CLI in real Docker without GitHub or model credentials."""
 
+from base64 import b64decode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -266,6 +267,36 @@ esac
     assert remote("show", ok["branch"] + ":result.txt") == "changed"
     assert subprocess.check_output(["/usr/bin/git", f"--git-dir={server.remote}", "show", ok["branch"] + ":binary.dat"]) == bytes([0, 1, 200, 255])
     call(*run_args(digest), expected=1)  # same revision cannot replay
+    assert ok["execution"]["requestConfidence"] == "reserved"
+    assert ok["execution"]["observed"]["requests"] == 1
+
+    env["PI_BRIDGE_CODING_BUDGET"] = '{"requests":3}'
+    budget_task = call(*run_args(setup("budgeted requests")), expected=1)["task"]
+    del env["PI_BRIDGE_CODING_BUDGET"]
+    stopped = status(budget_task)
+    assert stopped["audit"][-1]["reason"] == "GITHUB_CODE_BUDGET_REQUESTS", stopped
+    assert "executionCheckpoint" not in stopped
+    checkpoint = call("status", queue, budget_task, "--execution-checkpoint")["executionCheckpoint"]
+    assert b"+changed" in b64decode(checkpoint["patchBase64"])
+    metrics = checkpoint["diagnostics"]
+    assert metrics["tokenConfidence"] == metrics["costConfidence"] == "partial"
+    assert metrics["stop"] == {"reason": "REQUESTS", "observed": 3, "limit": 3}
+    assert [metrics["observed"][key] for key in ("requests", "input", "output", "cacheRead", "cacheWrite")] == [3, 120, 30, 10, 0]
+    assert len(pushes.read_text().splitlines()) == len(server.posts) // 2 == 1
+    call("github", "reconcile", config, queue, budget_task, expected=1)
+
+    for comment, reason in (("provider quota with no stats", "GITHUB_CODE_PROVIDER_QUOTA_EXHAUSTED"),
+                            ("unmetered success", "GITHUB_CODE_BUDGET_TELEMETRY")):
+        task = call(*run_args(setup(comment)), expected=1)["task"]
+        assert status(task)["audit"][-1]["reason"] == reason
+        checkpoint = call("status", queue, task, "--execution-checkpoint")["executionCheckpoint"]
+        assert b"+changed" in b64decode(checkpoint["patchBase64"])
+        assert checkpoint["diagnostics"]["tokenConfidence"] == "unknown"
+        assert not checkpoint["diagnostics"].get("stop")
+        if comment == "provider quota with no stats":
+            assert checkpoint["diagnostics"]["providerFailure"] == "QUOTA_EXHAUSTED"
+            assert "usage" not in checkpoint["diagnostics"]["codingRpc"]
+        assert len(pushes.read_text().splitlines()) == len(server.posts) // 2 == 1
 
     for comment, check, reason in (("reject symlink", "ok", "GITHUB_PATCH"), ("reject workflow", "ok", "GITHUB_PATCH"),
                                     ("oversized RPC payload", "ok", "GITHUB_CODE_RPC_PAYLOAD_LIMIT"),

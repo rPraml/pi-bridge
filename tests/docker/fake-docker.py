@@ -76,7 +76,8 @@ match args[0]:
                 sys.exit(7)
             print("SYNTHETIC_SUCCESS_OUTPUT")
             sys.exit(0)
-        commit = value("--bridge-code", create)
+        assert value("--entrypoint", create) == "/usr/local/bin/pi-bridge-budget-worker"
+        commit = create[create.index("--entrypoint") + 3]
         request = json.loads(sys.stdin.readline())
         assert request["type"] == "prompt"
         approved = json.loads("{" + request["message"].split("\n{", 1)[1])["approvedComments"]
@@ -94,6 +95,19 @@ match args[0]:
                 print("SYNTHETIC_RPC_PRIVATE" + "x" * 8192, file=sys.stderr, flush=True)
             emit({"messages": [{"role": "toolResult", "content": [{"type": "text", "text": delta}]}] * 6,
                   "type": "agent_end", "willRetry": False})
+        exhausted = text == "budgeted requests"
+        quota = text == "provider quota with no stats"
+        samples = 2 if exhausted else 0 if quota or text == "unmetered success" else 1
+        requests = 3 if exhausted else 0 if text == "unmetered success" else 1
+        Path(binds["/dispatch-budget"]).write_text(json.dumps({
+            "version": 1, "activeMillis": 1, "requests": requests,
+            "completed": requests, "usageSamples": samples, "costSamples": samples, "compactions": 0, "repairs": 0,
+            "input": 120 if samples else 0, "output": 30 if samples else 0,
+            "cacheRead": 10 if samples else 0, "cacheWrite": 0, "cost": 0.001 if samples else 0,
+            "providerFailure": "QUOTA_EXHAUSTED" if quota else None,
+            "stop": {"reason": "REQUESTS", "observed": 3, "limit": 3} if exhausted else None,
+            "warnings": [],
+        }))
         if text == "oversized RPC payload":
             emit({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
                                                     "content": [{"type": "text", "text": "x" * 270000}]}})
@@ -102,14 +116,16 @@ match args[0]:
         content = [{"type": "text", "text": "fixture-ok"}]
         if text == "approved revision changed":
             content.insert(0, {"type": "thinking", "thinking": "SYNTHETIC_RPC_PRIVATE" + "x" * 320000})
-        emit({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": content}})
+        emit({"type": "message_end", "message": {"role": "assistant",
+                                                 "stopReason": "error" if exhausted or quota else "stop", "content": content}})
         emit({"type": "agent_settled", "aborted": False})
         stats = json.loads(sys.stdin.readline())
         assert stats["type"] == "get_session_stats"
-        emit({"type": "response", "id": stats["id"], "command": stats["type"], "success": True,
-              "data": {"tokens": {"input": 120, "output": 30, "cacheRead": 10, "cacheWrite": 0, "total": 160},
-                       "cost": 0.001, "assistantMessages": 1, "toolCalls": 2,
-                       "contextUsage": {"tokens": 150, "contextWindow": 200000}, "sessionFile": "SYNTHETIC_RPC_PRIVATE"}})
+        if not quota:
+            emit({"type": "response", "id": stats["id"], "command": stats["type"], "success": True,
+                  "data": {"tokens": {"input": 120, "output": 30, "cacheRead": 10, "cacheWrite": 0, "total": 160},
+                           "cost": 0.001, "assistantMessages": 1, "toolCalls": 2,
+                           "contextUsage": {"tokens": 150, "contextWindow": 200000}, "sessionFile": "SYNTHETIC_RPC_PRIVATE"}})
         assert sys.stdin.read() == ""
         with TemporaryDirectory() as scratch:
             work = Path(scratch)

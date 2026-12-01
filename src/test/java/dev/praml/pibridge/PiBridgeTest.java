@@ -71,6 +71,14 @@ class PiBridgeTest {
         }
     }
 
+    @Test
+    void optionalStatsMayBeSkippedWithoutPreventingGracefulExit() throws Exception {
+        try (var rpc = new PiRpc(child("silent-stats"), Duration.ofSeconds(8))) {
+            assertEquals(null, rpc.sessionStats(Duration.ZERO));
+            rpc.finish();
+        }
+    }
+
     @ParameterizedTest
     @CsvSource(textBlock = """
             empty, PROTOCOL
@@ -130,7 +138,7 @@ class PiBridgeTest {
             aborted, RUN_FAILED, 1
             queued, PROTOCOL, 1
             unsettled, TIMEOUT, 124
-            shutdown-hang, TIMEOUT, 124
+            shutdown-hang, SHUTDOWN_TIMEOUT, 124
             """)
     void detectsRunAndShutdownFailures(String mode, RpcFailure.Kind error, int code) throws Exception {
         Result result = cli("shutdown-hang".equals(mode) ? "state" : "prompt", mode, "test");

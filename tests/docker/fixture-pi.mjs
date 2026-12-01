@@ -4,6 +4,8 @@ import fs from "node:fs";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { FileAuthStorageBackend } from "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js";
 
 const auth = "/pi-agent/auth.json";
@@ -36,6 +38,43 @@ async function smokeRealPi() {
         assert.fail("real Pi did not answer get_state");
     } finally {
         clearTimeout(timeout);
+        pi.kill();
+    }
+}
+
+async function smokeBudgetSdk() {
+    // Exercise the real reviewed SDK entrypoint as well as the raw transport
+    // fixture below. This catches accidentally launching the unpatched bundle.
+    const agent = fs.mkdtempSync("/tmp/fixture-budget-sdk-");
+    const claims = {"https://api.openai.com/auth": {chatgpt_account_id: "fixture"}};
+    const token = "dummy." + btoa(JSON.stringify(claims)) + ".dummy";
+    fs.writeFileSync(agent + "/auth.json", JSON.stringify({
+        "openai-codex": {type: "oauth", access: token, refresh: "synthetic", expires: 4000000000000},
+    }), {mode: 0o600});
+    const pi = spawn("node", ["--import=/opt/pi-bridge/fixture-sdk-stub.mjs", "/usr/local/bin/real-budget-pi",
+        ...process.argv.slice(2), "--model", "openai-codex/gpt-6.2-sol"], {
+        stdio: ["pipe", "pipe", "ignore"], env: {...process.env, PI_CODING_AGENT_DIR: agent},
+    });
+    const timer = setTimeout(() => pi.kill("SIGKILL"), 8000);
+    try {
+        const exited = once(pi, "exit");
+        pi.stdin.write(JSON.stringify({id: "sdk", type: "prompt", message: "Synthetic SDK smoke"}) + "\n");
+        let reason;
+        for await (const line of createInterface({input: pi.stdout})) {
+            const frame = JSON.parse(line);
+            if (frame.id === "sdk") assert.equal(frame.success, true);
+            if (frame.type === "message_end" && frame.message.role === "assistant") reason = frame.message.stopReason;
+            if (frame.type !== "agent_settled") continue;
+            pi.stdin.end();
+            assert.deepEqual(await exited, [0, null]);
+            assert.equal(reason, "stop");
+            const state = JSON.parse(fs.readFileSync("/tmp/fixture-sdk-budget.json"));
+            assert.deepEqual([state.requests, state.completed, state.input, state.output, state.cacheRead], [1, 1, 60, 15, 7]);
+            return;
+        }
+        assert.fail("budgeted SDK did not settle");
+    } finally {
+        clearTimeout(timer);
         pi.kill();
     }
 }
@@ -88,9 +127,82 @@ async function probe(ip, hostOnly) {
     for (const path of [...taskMarks, cacheMark]) fs.writeFileSync(path, "synthetic");
 }
 
+const usage = {input: 120, output: 30, cacheRead: 10, cacheWrite: 0, cost: {total: 0.001}};
+
+async function misdirected(init) {
+    // Exercise the same HTTP implementation as Pi: plain buffered POST bodies
+    // are replayed by Undici on a 421, independently of Pi's retry settings.
+    const require = createRequire("/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/package.json");
+    const { fetch } = require("undici");
+    let requests = 0;
+    let bytes = 0;
+    const server = createServer(async (req, res) => {
+        if (++requests !== 1) {
+            res.writeHead(500).end("unexpected second request");
+            return;
+        }
+        for await (const chunk of req) bytes += chunk.length;
+        res.writeHead(421).end("synthetic misdirected request");
+    });
+    try {
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const response = await fetch(`http://127.0.0.1:${server.address().port}/responses`, init);
+        assert.equal(await response.text(), "synthetic misdirected request");
+        assert.equal(response.status, 421);
+        assert.equal(requests, 1);
+        assert(bytes > 0);
+        assert.equal(String(bytes), init.headers.get("content-length"));
+        return new Response("synthetic misdirected request", {status: 421});
+    } finally {
+        server.close();
+        server.closeAllConnections();
+    }
+}
+
+async function exerciseTransport(budget, providerQuota = false) {
+    // Use the pinned transport itself, not just a synthetic turn counter.
+    // Docker has no network and the only fetch function is this fixture.
+    const { stream } = await import("/opt/pi-bridge/pi-ai-dist/api/openai-codex-responses.js");
+    const apiKey = "dummy." + btoa(JSON.stringify({"https://api.openai.com/auth": {chatgpt_account_id: "fixture"}})) + ".dummy";
+    const model = {id: "fixture", provider: "openai-codex", api: "openai-codex-responses",
+        input: ["text"], baseUrl: "https://fixture.invalid", cost: {input: 2, output: 4, cacheRead: 1, cacheWrite: 2}};
+    budget.primary = "primary";
+    let sends = 0;
+    for (let i = 0; i < 7; i++) {
+        const response = await stream(model, {messages: [{role: "user", content: "fixture turn " + i}]}, {
+            apiKey, sessionId: budget.primary, transport: "sse", maxRetries: 12,
+            fetch: async (_url, init) => {
+                assert.equal(init.redirect, "error");
+                assert.equal(budget.state.requests, ++sends); // durable reservation precedes every send
+                if (providerQuota) {
+                    return new Response(JSON.stringify({error: {type: "usage_limit_reached",
+                        message: "SYNTHETIC_RPC_PRIVATE"}}), {status: 429});
+                }
+                if (sends === 1) return misdirected(init);
+                const done = {type: "response.completed", response: {status: "completed", output: [],
+                    usage: {input_tokens: 65, output_tokens: 15, input_tokens_details: {cached_tokens: 5}}}};
+                return new Response("data: " + JSON.stringify(done) + "\n\n");
+            },
+        }).result();
+        const expected = providerQuota || i === 0 || i >= 3 ? "error" : "stop";
+        assert.equal(response.stopReason, expected, response.errorMessage);
+        if (!providerQuota && i === 0) assert.match(response.errorMessage, /synthetic misdirected request/);
+    }
+    assert.equal(sends, providerQuota ? 1 : 3);
+    if (providerQuota) {
+        assert.equal(budget.state.providerFailure, "QUOTA_EXHAUSTED");
+        assert.equal(budget.state.stop, null);
+    } else {
+        assert.deepEqual(budget.state.stop, {reason: "REQUESTS", observed: 3, limit: 3});
+    }
+}
+
+let ignoreStats = false;
 for await (const line of createInterface({ input: process.stdin })) {
     const { id, type, message } = JSON.parse(line);
     if (type === "get_session_stats") {
+        if (ignoreStats) continue;
         emit({type: "response", id, command: type, success: true,
             data: {tokens: {input: 120, output: 30, cacheRead: 10, cacheWrite: 0, total: 160}, cost: 0.001,
                 assistantMessages: 1, toolCalls: 2, contextUsage: {tokens: 150, contextWindow: 200000},
@@ -100,6 +212,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     assert.equal(type, "prompt");
     emit({ type: "response", id, command: "prompt", success: true, data: { disposition: "started" } });
     const [op, ip, hostOnly] = message.trim().split(" ");
+    let stopReason = "stop";
     if (message.startsWith("Implement the approved coding request")) {
         assert.equal(process.cwd(), "/workspace");
         assert.equal(fs.readFileSync("result.txt", "utf8"), "base\n");
@@ -121,7 +234,21 @@ for await (const line of createInterface({ input: process.stdin })) {
         fs.writeFileSync(auth, "synthetic refresh stays in the container");
         const approved = JSON.parse(message.slice(message.indexOf("\n{") + 1)).approvedComments;
         assert.equal(approved.length, 1);
+        const budget = globalThis.piBridgeBudget;
+        assert(budget);
+        budget.clock = () => budget.started + 1;
+        const quota = approved[0].text === "provider quota with no stats";
+        if (quota || approved[0].text === "budgeted requests") {
+            await exerciseTransport(budget, quota);
+            stopReason = "error";
+            ignoreStats = quota;
+        } else if (approved[0].text !== "unmetered success") {
+            const ticket = budget.begin(undefined, false);
+            budget.reserve(ticket, undefined, {id: "synthetic"}, {input: []}, {messages: []});
+            budget.finish(ticket, usage, true);
+        }
         if (approved[0].text === "approved revision changed") {
+            await smokeBudgetSdk();
             const delta = "SYNTHETIC_RPC_PRIVATE" + "x".repeat(64 * 1024);
             for (let i = 0; i < 160; i++) {
                 emit({type: "message_update", usage: {}, assistantMessageEvent: {type: "text_delta", contentIndex: 0, delta}});
@@ -163,6 +290,6 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (message.includes('"text":"approved revision changed"')) {
         content.unshift({type: "thinking", thinking: "SYNTHETIC_RPC_PRIVATE" + "x".repeat(320000)});
     }
-    emit({ type: "message_end", message: {role: "assistant", stopReason: "stop", content} });
+    emit({ type: "message_end", message: {role: "assistant", stopReason, content} });
     emit({ type: "agent_settled", aborted: false });
 }

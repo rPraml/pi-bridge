@@ -47,12 +47,23 @@ final class QueueCli {
                 }
                 case "status" -> {
                     boolean showOutput = args.length == 4 && "--verification-output".equals(args[3]);
-                    require(args.length == 3 || showOutput);
+                    boolean showCheckpoint = args.length == 4 && "--execution-checkpoint".equals(args[3]);
+                    require(args.length == 3 || showOutput || showCheckpoint);
                     UUID id = id(args[2]);
-                    var status = queue(args[1]).status(id, showOutput);
+                    var status = queue(args[1]).status(id, showOutput, showCheckpoint);
                     var json = statusJson(status);
                     if (showOutput) {
                         json.put("verificationOutput", status.verificationOutput());
+                    }
+                    if (showCheckpoint) {
+                        var checkpoint = status.executionCheckpoint();
+                        if (checkpoint == null) {
+                            json.putNull("executionCheckpoint");
+                        } else {
+                            var details = json.putObject("executionCheckpoint");
+                            details.put("patchBase64", checkpoint.patchBase64());
+                            details.set("diagnostics", checkpoint.diagnostics());
+                        }
                     }
                     out.println(json);
                 }

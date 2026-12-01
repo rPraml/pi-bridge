@@ -16,6 +16,10 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && install -d -o "${WORKER_UID}" -g "${WORKER_GID}" /home/worker /workspace /cache /cache/npm /cache/maven \
     && mkdir -p /pi-agent /credentials
 COPY --chmod=0555 pi-bridge-worker /usr/local/bin/pi-bridge-worker
+COPY --chmod=0555 pi-bridge-budget-worker /usr/local/bin/pi-bridge-budget-worker
+COPY --chmod=0555 execution-budget.mjs budget-runtime.mjs install-budget-hook.mjs /opt/pi-bridge/
+RUN node /opt/pi-bridge/install-budget-hook.mjs /usr/local/lib/node_modules/@earendil-works \
+    && ln -s /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js /usr/local/bin/pi-bridge-budget-pi
 
 ENV HOME=/home/worker \
     TMPDIR=/tmp \

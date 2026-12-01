@@ -1,3 +1,7 @@
 *
 !Dockerfile
 !pi-bridge-worker
+!pi-bridge-budget-worker
+!execution-budget.mjs
+!budget-runtime.mjs
+!install-budget-hook.mjs

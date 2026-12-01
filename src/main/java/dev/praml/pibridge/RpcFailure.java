@@ -20,7 +20,7 @@ final class RpcFailure extends Exception {
         RPC_STRUCTURE_LIMIT("Pi stdout exceeded a JSON structure limit"), // Parser constraints
         REJECTED("Pi rejected the RPC command"), RUN_FAILED("Pi did not complete the prompt successfully"), // RPC outcomes
         EXIT("Pi exited unsuccessfully"), TIMEOUT("Pi RPC deadline exceeded"), // Process lifecycle
-        CANCELLED("Pi RPC cancelled"), CLEANUP("local subprocess cleanup failed");
+        SHUTDOWN_TIMEOUT("Pi shutdown deadline exceeded"), CANCELLED("Pi RPC cancelled"), CLEANUP("local subprocess cleanup failed");
 
         final String diagnostic;
 
