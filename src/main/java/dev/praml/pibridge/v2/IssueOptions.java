@@ -13,7 +13,8 @@ import java.util.regex.Pattern;
  * Callers must authenticate/authorize a comment BEFORE parsing it.
  */
 public record IssueOptions(String model, String thinking, Boolean review, BigDecimal budgetUsd, String prompt) {
-    private static final Pattern DIRECTIVE = Pattern.compile("^(model|thinking|review|budget):[ \\t]*(.*?)[ \\t]*$", Pattern.CASE_INSENSITIVE);
+    private static final String DIRECTIVE_REGEX = "^(model|thinking|review|budget):[ \\t]*(.*?)[ \\t]*$";
+    private static final Pattern DIRECTIVE = Pattern.compile(DIRECTIVE_REGEX, Pattern.CASE_INSENSITIVE);
     private static final Pattern MODEL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._/-]{0,127}");
     private static final Pattern FENCE = Pattern.compile("^ {0,3}(`{3,}|~{3,}).*$");
     private static final List<String> THINKING = List.of("off", "minimal", "low", "medium", "high", "xhigh");
