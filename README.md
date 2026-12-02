@@ -1,5 +1,10 @@
 # pi-bridge
 
+> **v2 development:** [PR #36](https://github.com/rPraml/pi-bridge/pull/36) is a
+> work in progress. See [v2 implementation status](docs/v2-mvp.md). The current
+> CLI and the operational instructions below still describe v1; do not start
+> the stopped dispatcher while evaluating v2.
+
 **Turn approved GitHub task comments into verified drafts for human review.** pi-bridge is an experimental, self-hosted Java 25 command-line application for Linux. It coordinates [Pi](https://github.com/earendil-works/pi), the coding agent; it is not Pi itself, a GitHub Actions runner, a GitHub login service, or a public SaaS. Status: **0.0.6 development** · [Apache-2.0](LICENSE).
 
 An owner opens an issue and puts the instructions in a comment or [pins the exact issue body](GITHUB.md#pinning-issue-requirements) from that comment. An authorized reviewer can approve the exact comment revision with a qualifying 👍. The bridge can claim one batch, run Pi in a Docker container (a restricted process environment that shares the host kernel), and test the resulting changes in a second container with networking disabled. If verification and publication checks pass, the host opens a **draft pull request (PR)**: a proposed change for people to inspect, not a merge or a deployment.

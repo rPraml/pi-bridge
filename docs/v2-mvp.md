@@ -1,7 +1,8 @@
 # pi-bridge 2.0 – agreed MVP
 
-Status: implementation in progress. This document describes the target, **not**
-capabilities of the deployed v1 dispatcher. Do not start the old dispatcher.
+Status: implementation in progress. PR [#36](https://github.com/rPraml/pi-bridge/pull/36)
+contains tested v2 components, not an installable v2 dispatcher. The current CLI
+still starts v1 commands; do not start the old dispatcher.
 
 ## Operating model
 - Dedicated host account `pi-agent`, normal local Pi installation and developer
@@ -32,17 +33,50 @@ capabilities of the deployed v1 dispatcher. Do not start the old dispatcher.
 - Old Docker/budget/checkpoint classes and docs may be removed; no live v1
   service needs compatibility.
 
-## Scope of this foundation commit
-- Standalone, typed issue options parser (authorization remains caller's duty).
-- Git worktree creation and explicit closed-PR cleanup utility.
+## Implemented components (not yet wired to dispatch)
 
-## Next implementation slices
-1. Native Pi RPC runner, durable sessions and process-tree shutdown.
-2. Fresh SQLite task store and GitHub approved-comment conversation state.
-3. Issue poller/coordinator and report/PR idempotency.
-4. Quota recovery, budget prompts and optional reviewer.
-5. Poll PR state; safe automatic cleanup and restart recovery.
-6. Replace old CLI and delete obsolete classes, docs and tests.
+- `IssueOptions` parses standalone directives outside fenced blocks. It does not
+  authenticate input or enforce local model policy; its caller must pass a
+  verified snapshot and resolve options against trusted configuration.
+- `NativePiRunner` uses installed Pi **1.7.0** RPC over JSONL, validates the
+  effective provider/model/thinking level before prompting, and disables Pi's
+  RPC-level auto-retry. This is not a guard against provider-internal retries.
+  It waits for `agent_settled`, obtains optional cumulative session estimates,
+  closes stdin and waits for shutdown. Exit, timeout, protocol failures and
+  generic assistant errors are **not** evidence of provider quota exhaustion.
+- Native coding and tools-disabled review use separate private session slots.
+  A fresh run uses `--session-dir` and `--session-id`; continuation uses the
+  exact existing path with `--session`. The bridge validates the session ID,
+  file scope and header checkout. It never silently starts a fresh session in
+  place of a missing one. Worktrees are not a security or process boundary.
+- `TaskStore` persists v2 task identity, state and session/PR references in
+  SQLite. `PullRequestReaper` can poll completed PR-bearing tasks through a
+  GitHub read function: it verifies current PR number, repository ID on both
+  sides, head branch and closure before moving through `CLEANUP_PENDING` to
+  `CLOSED`. Both merged and unmerged closures qualify. A retry rechecks GitHub
+  even if a previous local removal already finished. The reaper never deletes
+  remote branches or clears session history.
+- `WorktreeManager` creates from the fetched default branch, not the local base
+  branch. Explicit reconciliation discards changes and conflicts in a stopped,
+  registered task worktree only after fetching the existing task branch. A
+  missing remote task branch is not authority to delete unpublished work.
+
+## Remaining integration and release gates
+
+1. Add the v2 CLI, foreground coordinator and exclusive installation ownership.
+   Reconcile uncertain processes on restart before using the reaper or resetting
+   any worktree. Observed descendant shutdown is best effort, not containment.
+2. Bind authorized comment revisions and adopted issue bodies to durable claims,
+   including immutable effective model/review/budget policy and revalidation.
+3. Connect intake and the runner, checkpoint exact session references before
+   continuation, and implement clarification and quota wake-up transactions.
+   Use verified provider evidence and persistent account backoff, not message text.
+4. Connect PR identity, report idempotency, optional review orchestration and
+   scheduled cleanup, including private session retention or deletion.
+5. Replace the old CLI and remove the v1 dispatcher and its obsolete tests/docs
+   only when v2's end-to-end synthetic and native runtime checks cover the switch.
+
+Until these gates pass, do not install v2 or point it at the old SQLite file.
 
 ## Host trust model
 Pi runs with the full permissions of `pi-agent`, including potentially root-

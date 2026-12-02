@@ -1,4 +1,9 @@
 # Security requirements
+
+The controls below describe v1. The [v2 native execution design](docs/v2-mvp.md#host-trust-model)
+changes the credential and process trust boundary; do not carry the v1 Docker
+risk acceptance forward as approval of a native v2 installation.
+
 Threats: malicious issue text/comments, repository instructions, compromised dependencies, prompt injection, arbitrary code execution, credential theft, path traversal, duplicate jobs, unauthorized MCP requests and resource exhaustion.
 
 - Deny by default. Authenticate and authorize outside the model. Verify GitHub actor permissions and explicit approval; labels or issue text alone never authorize execution. Bind approval to exact scope/revision; changed scope requires reapproval.

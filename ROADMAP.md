@@ -1,4 +1,8 @@
 # Roadmap
+
+Active development: [v2 native workflow and remaining release gates](docs/v2-mvp.md).
+The v1 milestones below are historical on the v2 branch.
+
 - 0.0.1: local Java RPC proof of concept, CLI, process supervision, synthetic tests.
 - 0.0.2: durable SQLite queue, limits, cancellation, audit and restart reconciliation.
 - 0.0.3: Host `gh` issue polling, verified approvals, comments and status, and tested Linux Native Image support; no external execution without an isolated adapter.
