@@ -51,7 +51,7 @@ final class PiRpc implements AutoCloseable {
     private static final Duration SHUTDOWN_GRACE = Duration.ofSeconds(1);
 
     enum Command {
-        STATE("get_state"), PROMPT("prompt"), SESSION_STATS("get_session_stats");
+        STATE("get_state"), PROMPT("prompt"), SESSION_STATS("get_session_stats"), DISABLE_RETRY("set_auto_retry");
 
         final String wireName;
 
@@ -114,6 +114,8 @@ final class PiRpc implements AutoCloseable {
         var payload = JSON.createObjectNode().put("id", id).put("type", command.wireName);
         if (command == Command.PROMPT) {
             payload.put("message", message);
+        } else if (command == Command.DISABLE_RETRY) {
+            payload.put("enabled", false);
         }
         byte[] data = JSON.writeValueAsBytes(payload);
         if (data.length > FRAME_LIMIT) {
