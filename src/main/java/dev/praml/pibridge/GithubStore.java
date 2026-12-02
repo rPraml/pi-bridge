@@ -69,7 +69,7 @@ final class GithubStore {
                     .stream()
                     .sorted(Comparator.comparing(Revision::updated).thenComparing(r -> r.source.kind).thenComparingLong(r -> r.source.id))
                     .toList();
-            // JSON framing keeps source boundaries unambiguous. No issue body, review body, or mutable title.
+            // Digest only approved comment revisions. An issue-body pin, if present, is part of the comment text.
             var root = JSON.createObjectNode().put("repositoryId", repository).put("thread", thread);
             var instructions = root.putArray("approvedComments");
             for (var revision : ordered) {

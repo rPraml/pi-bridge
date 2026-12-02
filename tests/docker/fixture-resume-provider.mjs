@@ -17,14 +17,25 @@ const tool = (id, command) => {
         {type: 'response.output_item.done', output_index: 0, item}, finish([item]));
 };
 
+const done = () => {
+    const item = {type: 'message', id: 'msg_final', status: 'completed', role: 'assistant',
+        content: [{type: 'output_text', text: 'Fixture complete.', annotations: []}]};
+    return sse({type: 'response.output_item.added', output_index: 0, item: {...item, content: []}},
+        {type: 'response.output_item.done', output_index: 0, item}, finish([item]));
+};
+
 const fixtureFetch = async (url, opts) => {
     assert(String(url).endsWith('/responses'));
     assert.equal(opts.redirect, 'error');
     const bytes = Buffer.from(await new Response(opts.body).arrayBuffer());
     const body = JSON.parse(opts.headers.get('content-encoding') === 'zstd' ? zstdDecompressSync(bytes) : bytes);
     const context = JSON.stringify(body.input);
-    assert.equal((context.match(/quota fixture (?:ordinary|edited|crash|cancel|limit|lost|moved|revoked|interrupted|switched|missing|torn)/g) || []).length, 1);
     const turn = budget.state.requests;
+    if (context.includes('no workspace changes')) {
+        assert.equal(turn, 1);
+        return done();
+    }
+    assert.equal((context.match(/quota fixture (?:ordinary|edited|crash|cancel|limit|lost|moved|revoked|interrupted|switched|missing|torn)/g) || []).length, 1);
     if (turn === 1) {
         return tool('first', `printf 'first\\n' >> effects; printf 'ignored\\n' > progress.ignored; printf 'untracked\\n' > scratch.txt; \
             printf 'committed\\n' > committed.txt; git add committed.txt; git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m checkpoint; \
@@ -57,10 +68,7 @@ const fixtureFetch = async (url, opts) => {
     assert.equal(turn, 5);
     assert.equal(readFileSync('effects', 'utf8'), 'first\nsecond\n');
     writeFileSync('index-before-export.ignored', readFileSync('.git/index'));
-    const item = {type: 'message', id: 'msg_final', status: 'completed', role: 'assistant',
-        content: [{type: 'output_text', text: 'Fixture complete.', annotations: []}]};
-    return sse({type: 'response.output_item.added', output_index: 0, item: {...item, content: []}},
-        {type: 'response.output_item.done', output_index: 0, item}, finish([item]));
+    return done();
 };
 
 globalThis.fetch = async (...args) => {
