@@ -10,6 +10,6 @@ The verifier never ran and GitHub had no branch or draft PR. The staged credenti
 
 ## What changed
 
-[PR #19](https://github.com/rPraml/pi-bridge/pull/19) fixed [#16](https://github.com/rPraml/pi-bridge/issues/16): lifetime byte caps are gone, and records are validated incrementally. Assistant messages retain only the stop reason and bounded final text. Coding diagnostics retain numeric counters and available Pi session usage, not raw logs. See the [current limits](../README.md#protocol-and-limits).
+[PR #19](https://github.com/rPraml/pi-bridge/pull/19) fixed [#16](https://github.com/rPraml/pi-bridge/issues/16): lifetime byte caps are gone, and records are validated incrementally. Assistant messages retain only the stop reason and bounded final text. Coding diagnostics retain numeric counters and available Pi session usage, not raw logs. See the [current limits](../ARCHITECTURE.md#protocol-and-limits).
 
 Pi 1.7.0 can reopen a saved session, but an offline probe confirmed it has no RPC `continue` command. Session statistics report usage, not quota availability. The remaining work is [#17 execution budgets](https://github.com/rPraml/pi-bridge/issues/17), then [#18 quota suspension and resumption](https://github.com/rPraml/pi-bridge/issues/18), before continuing [#15](https://github.com/rPraml/pi-bridge/issues/15). Investigation and regression tests used no live model calls.
