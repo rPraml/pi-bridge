@@ -34,7 +34,7 @@ final class TaskQueue {
     static final int VERIFICATION_OUTPUT_LIMIT = 64 * 1024;
     static final int EXECUTION_PATCH_LIMIT = 1024 * 1024;
     static final int EXECUTION_DIAGNOSTICS_LIMIT = 16 * 1024;
-    private static final int SCHEMA_VERSION = 8;
+    private static final int SCHEMA_VERSION = 9;
     // Older schemas constrain the coarse execution state. The quota phase extends only INTERRUPTED.
     private static final String COLUMNS = "id, retry_of, coalesce(quota_phase, state) AS state, created_at, updated_at";
 
@@ -294,7 +294,10 @@ final class TaskQueue {
                 }
                 if (version < 8) {
                     GithubStore.migrateAutomatic(sql);
-                    sql.executeUpdate("PRAGMA user_version = 8");
+                }
+                if (version < 9) {
+                    QuotaState.migrateAutomatic(sql);
+                    sql.executeUpdate("PRAGMA user_version = 9");
                 }
             }
             return null;
@@ -534,7 +537,7 @@ final class TaskQueue {
         return transaction(false, connection -> publication(connection, id));
     }
 
-    private static @Nullable Publication publication(Connection connection, UUID id) throws SQLException {
+    static @Nullable Publication publication(Connection connection, UUID id) throws SQLException {
         String select = "SELECT * FROM github_publication WHERE task_id = ?";
         try (var query = sql(connection, select, id.toString()); var rows = query.executeQuery()) {
             if (!rows.next()) {

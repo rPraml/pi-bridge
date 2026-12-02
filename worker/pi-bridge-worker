@@ -2,7 +2,7 @@
 set -eu
 umask 077
 case "${1:-}" in
-    --bridge-code|--bridge-test)
+    --bridge-code|--bridge-code-quota-v2|--bridge-test)
         mode=$1
         commit=$2
         shift 2
@@ -24,6 +24,10 @@ case "${1:-}" in
         fi
         if [ "$mode" = --bridge-test ]; then
             exec "$@"
+        fi
+        if [ "$mode" = --bridge-code-quota-v2 ]; then
+            test "${PI_BRIDGE_DURABLE_SESSION:-}" = 1
+            test -n "${PI_BRIDGE_CODEX_ACCOUNT_HASH:-}"
         fi
         cp /dispatch-auth.json /pi-agent/auth.json
         chmod 0600 /pi-agent/auth.json

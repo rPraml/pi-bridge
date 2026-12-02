@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -36,11 +37,14 @@ final class GithubDispatchLoop {
     private final DockerWorker docker;
     private final Path quotaRegistry;
     private final String quotaGroup;
+    private final @Nullable Path quotaRoot;
+    private final boolean fallback;
     private final Clock clock;
     private final PrintStream out;
     private final PrintStream err;
     private final Map<String, Instant> due = new HashMap<>();
     private final Map<String, String> bases = new HashMap<>();
+    private Instant nextQuotaScan = Instant.MIN;
     private @Nullable String dockerScope;
     private @Nullable String queueRegistration;
     private @Nullable Disabled disabled;
@@ -53,6 +57,7 @@ final class GithubDispatchLoop {
             DockerWorker docker,
             Path quotaRegistry,
             String quotaGroup,
+            @Nullable Path quotaRoot,
             Clock clock,
             PrintStream out,
             PrintStream err) {
@@ -64,6 +69,8 @@ final class GithubDispatchLoop {
         this.docker = docker;
         this.quotaRegistry = quotaRegistry;
         this.quotaGroup = quotaGroup;
+        this.quotaRoot = snapshot.config().quotaAvailability() ? quotaRoot : null;
+        this.fallback = this.quotaRoot != null && snapshot.config().quotaContinuationFallback();
         this.clock = clock;
         this.out = out;
         this.err = err;
@@ -89,6 +96,9 @@ final class GithubDispatchLoop {
     }
 
     void run(QueueDatabase database) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+        if (quotaRoot != null && !fallback) {
+            err.println("pi-bridge: no supported non-generation Codex quota check; suspended tasks will not send model requests");
+        }
         new LocalWorker(docker, err).runGithub(database, (queue, owner) -> next(database, queue, owner), (queue, claim) -> Objects
                 .requireNonNull(selected)
                 .execute(queue, claim), this::settled);
@@ -118,6 +128,9 @@ final class GithubDispatchLoop {
                 }
                 var now = clock.instant();
                 var next = due.values().stream().min(Instant::compareTo).orElseThrow();
+                if (fallback && nextQuotaScan.isBefore(next)) {
+                    next = nextQuotaScan;
+                }
                 if (next.isAfter(now)) {
                     Duration wait = Duration.between(now, next);
                     Thread.sleep(wait.compareTo(CHECK_INTERVAL) < 0 ? wait : CHECK_INTERVAL);
@@ -125,9 +138,21 @@ final class GithubDispatchLoop {
                 }
                 docker.sweepIfDue();
                 try {
-                    var claim = scan(queue, store, intake, scope, owner, now);
-                    if (claim != null) {
-                        return claim;
+                    if (fallback && !nextQuotaScan.isAfter(now)) {
+                        nextQuotaScan = now.plus(CHECK_INTERVAL);
+                        var id = queue.transaction(false, c -> QuotaState.nextAutomatic(c, quotaGroup, now));
+                        if (id != null) {
+                            var resumed = continueTask(queue, store, intake, id, owner);
+                            if (resumed != null) {
+                                return resumed;
+                            }
+                        }
+                    }
+                    if (due.values().stream().anyMatch(at -> !at.isAfter(now))) {
+                        var claim = scan(queue, store, intake, scope, owner, now);
+                        if (claim != null) {
+                            return claim;
+                        }
                     }
                 } catch (Disabled e) {
                     throw e;
@@ -135,6 +160,9 @@ final class GithubDispatchLoop {
                     GithubCli.report(e, err);
                     var retry = GithubCli.retryAt(clock, e);
                     due.replaceAll((repo, at) -> at.isAfter(retry) ? at : retry);
+                    if (nextQuotaScan.isBefore(retry)) {
+                        nextQuotaScan = retry;
+                    }
                 }
             }
         } catch (Disabled e) {
@@ -216,13 +244,87 @@ final class GithubDispatchLoop {
         var dispatch = new GithubDispatch(api, git, docker, base, settings.verification(), err);
         dispatch.scope(repo, thread, store);
         verifyLocal();
-        var claim = store.handoffAutomatic(batch, owner, clock.instant(), since, quotaGroup);
+        QuotaState.@Nullable Plan plan = null;
+        if (quotaRoot != null) {
+            String fingerprint = dispatch.fingerprint(quotaPolicy(repo));
+            var slot = QuotaCheckpoint.newSlot(quotaRoot);
+            plan = new QuotaState.Plan(slot.toString(), quotaGroup, repo.configured(), thread, batch.digest(), fingerprint, true);
+        }
+        var claim = store.handoffAutomatic(batch, owner, clock.instant(), since, quotaGroup, plan);
         if (claim != null) {
-            GithubDispatch.Authority approval = task -> GithubCli.revalidate(queue, intake, repo, thread, task, batch.digest());
-            dispatch.automatic(approval, this::verifyLocal, quotaGroup, clock);
-            selected = dispatch;
+            configureAttempt(queue, intake, repo, thread, batch.digest(), dispatch, plan);
         }
         return claim;
+    }
+
+    private TaskQueue.@Nullable Claim continueTask(TaskQueue queue,
+            GithubStore store,
+            GithubIntake intake,
+            UUID id,
+            String owner) throws IOException, SQLException, TaskQueue.Refusal, InterruptedException {
+        var saved = queue.transaction(false, c -> QuotaState.read(c, id));
+        if (saved == null) {
+            return null;
+        }
+        var plan = saved.plan();
+        var base = bases.get(plan.repository());
+        var lock = queue.lockGithub();
+        try (lock) {
+            if (base != null) {
+                try {
+                    var repo = GithubCli.findIfPresent(intake, plan.repository());
+                    if (repo != null) {
+                        var dispatch = new GithubDispatch(api, git, docker, base, settings.verification(), err);
+                        dispatch.scope(repo, plan.thread(), store);
+                        verifyQuotaScope(repo, dispatch, plan);
+                        if (intake.revalidate(repo, plan.thread(), id, plan.digest())) {
+                            verifyQuotaScope(repo, dispatch, plan);
+                            var claim = queue.transaction(true, c -> QuotaState.claim(c, id, saved, owner, clock.instant(), true));
+                            if (claim != null) {
+                                configureAttempt(queue, intake, repo, plan.thread(), plan.digest(), dispatch, plan);
+                            }
+                            return claim;
+                        }
+                    }
+                } catch (GithubDispatch.ScopeChanged | DockerWorker.Failure ignored) {
+                    // A stale pin or mismatched scope requires inspection, not another continuation.
+                } catch (GithubApi.ApiException e) {
+                    if (e.statusCode() != 404) {
+                        throw e;
+                    }
+                }
+            }
+            queue.transaction(true, c -> {
+                QuotaState.pause(c, id, "RESUME_AUTHORIZATION_OR_CONFIGURATION_CHANGED", clock.instant());
+                return null;
+            });
+        }
+        return null;
+    }
+
+    private void configureAttempt(TaskQueue queue,
+            GithubIntake intake,
+            GithubIntake.Repository repo,
+            int thread,
+            String digest,
+            GithubDispatch dispatch,
+            QuotaState.@Nullable Plan plan) {
+        GithubDispatch.Authority approval = task -> GithubCli.revalidate(queue, intake, repo, thread, task, digest);
+        dispatch.automatic(approval, plan == null ? this::verifyLocal : () -> verifyQuotaScope(repo, dispatch, plan), quotaGroup, clock);
+        selected = dispatch;
+    }
+
+    private void verifyQuotaScope(GithubIntake.Repository repo, GithubDispatch dispatch, QuotaState.Plan plan) throws IOException {
+        verifyLocal();
+        if (quotaRoot == null || !quotaRoot.equals(Path.of(plan.slot()).getParent()) || !quotaGroup.equals(plan.group()) || !plan
+                .fingerprint()
+                .equals(dispatch.fingerprint(quotaPolicy(repo)))) {
+            throw new GithubDispatch.ScopeChanged("automatic quota scope or Codex account changed");
+        }
+    }
+
+    private String quotaPolicy(GithubIntake.Repository repo) {
+        return GithubCli.policy(snapshot.config(), repo, quotaRegistry) + "\n" + quotaRoot + "\n" + quotaGroup;
     }
 
     private void verifyLocal() throws IOException {

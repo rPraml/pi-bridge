@@ -27,7 +27,8 @@ record CodingBudget(Duration active, Duration verification, ObjectNode limits) {
     enum Stop {
         ACTIVE_TIME, REQUESTS, UNCACHED_TOKENS, CACHED_TOKENS, ESTIMATED_COST, CONTEXT, // resource limits
         FAILED_REPAIRS, REPEATED_REQUEST, REPEATED_TOOL, COMPACTIONS, // watchdogs
-        CONCURRENT_REQUEST, UNSUPPORTED_TRANSPORT, CHECKPOINT_STORAGE, PROBE_TIME, PROBE_OUTPUT, PROBE_INCOMPLETE, UNMETERED_USAGE;
+        CONCURRENT_REQUEST, UNSUPPORTED_TRANSPORT, CHECKPOINT_STORAGE, CODEX_ACCOUNT_CHANGED, // transport and persistence
+        PROBE_TIME, PROBE_OUTPUT, PROBE_INCOMPLETE, UNMETERED_USAGE;
 
         static @Nullable Stop read(JsonNode value) {
             for (Stop stop : values()) {
@@ -105,6 +106,12 @@ record CodingBudget(Duration active, Duration verification, ObjectNode limits) {
 
     record Snapshot(ObjectNode diagnostics, @Nullable Stop stop, @Nullable ProviderFailure providerFailure, @Nullable ObjectNode balance,
                     long retryAtMillis, boolean settledPrimaryQuota, boolean probeSucceeded) {
+        boolean confirmedQuota() {
+            return providerFailure == ProviderFailure.QUOTA_EXHAUSTED && diagnostics
+                    .path("providerStatus")
+                    .intValue(0) == 429 && "usage_limit_reached".equals(diagnostics.path("providerCode").stringValue(null));
+        }
+
         boolean advances(@Nullable String previous) {
             if (balance == null || !completeAccounting()) {
                 return false;
@@ -179,9 +186,9 @@ record CodingBudget(Duration active, Duration verification, ObjectNode limits) {
             long usage = counts.path("usageSamples").longValue();
             long cost = counts.path("costSamples").longValue();
             var usd = value.path("cost");
-            if (completed > requests || usage > completed || cost > completed || counts
-                    .path("quotaRejections")
-                    .longValue() > completed || counts.path("compactions").longValue() > requests || !nonNegative(usd)) {
+            if (completed > requests || cost > usage || usage + counts.path("quotaRejections").longValue() > completed || counts
+                    .path("compactions")
+                    .longValue() > requests || !nonNegative(usd)) {
                 return unknown(result);
             }
             var termination = value.path("stop");

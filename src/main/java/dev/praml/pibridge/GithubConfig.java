@@ -28,7 +28,8 @@ import org.yaml.snakeyaml.nodes.ScalarNode;
 import org.yaml.snakeyaml.nodes.SequenceNode;
 import org.yaml.snakeyaml.nodes.Tag;
 
-record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections, boolean riskAccepted, @Nullable Dispatch dispatch) {
+record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections, boolean riskAccepted, @Nullable Dispatch dispatch,
+                    boolean quotaAvailability, boolean quotaContinuationFallback) {
     private static final int MAX_BYTES = 64 * 1024;
     private static final int MAX_DEPTH = 8;
     private static final Duration MAX_DURATION = Duration.ofHours(1);
@@ -42,7 +43,7 @@ record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections, bo
     }
 
     GithubConfig(Set<String> excludedUsers, Map<String, Section> sections) {
-        this(excludedUsers, sections, false, null);
+        this(excludedUsers, sections, false, null, false, false);
     }
 
     record Dispatch(String image, String model, List<String> verification, @Nullable String seconds) {
@@ -118,7 +119,8 @@ record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections, bo
             // Parser diagnostics may contain raw YAML snippets; do not attach the cause.
             throw invalid("expected one valid UTF-8 YAML document within parser limits");
         }
-        var top = fields(root, "document", "exclude-users", "github", "automatic-dispatch", "automatic-dispatch-risk-acceptance");
+        var top = fields(root, "document", "exclude-users", "github", // intake
+                "automatic-dispatch", "automatic-dispatch-risk-acceptance", "quota-availability", "quota-continuation-fallback");
         Set<String> excludedUsers = Set.copyOf(optionalList(top, "exclude-users", USER));
         var sections = new LinkedHashMap<String, Section>();
         var seenRepositories = new HashSet<String>();
@@ -130,8 +132,19 @@ record GithubConfig(Set<String> excludedUsers, Map<String, Section> sections, bo
             throw invalid("automatic-dispatch-risk-acceptance must be disabled or owner-approved");
         }
         var dispatch = top.containsKey("automatic-dispatch") ? dispatch(top.get("automatic-dispatch")) : null;
-        var config = new GithubConfig(excludedUsers, sections, acceptance.equals("owner-approved"), dispatch);
+        boolean availability = optIn(top, "quota-availability", "owner-enabled");
+        boolean fallback = optIn(top, "quota-continuation-fallback", "owner-approved");
+        var config = new GithubConfig(excludedUsers, sections, acceptance.equals("owner-approved"), dispatch, availability, fallback);
         return new Snapshot(config, GithubStore.hash(yaml));
+    }
+
+    private static boolean optIn(Map<String, Node> fields, String key, String enabled) {
+        var node = fields.get(key);
+        String value = node == null ? "disabled" : scalar(node, key, Tag.STR);
+        if (!"disabled".equals(value) && !enabled.equals(value)) {
+            throw invalid(key + " must be disabled or " + enabled);
+        }
+        return enabled.equals(value);
     }
 
     private static Dispatch dispatch(@Nullable Node node) {

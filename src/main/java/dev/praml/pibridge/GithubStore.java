@@ -372,9 +372,9 @@ final class GithubStore {
             String owner,
             Instant now,
             Instant since,
-            String quotaGroup) throws SQLException, TaskQueue.Refusal {
-        // New work shares the account gate; only supervised dispatch creates a resumable checkpoint plan.
-        return handoff(batch, owner, now, quotaGroup, null, since);
+            String quotaGroup,
+            QuotaState.@Nullable Plan quota) throws SQLException, TaskQueue.Refusal {
+        return handoff(batch, owner, now, quotaGroup, quota, since);
     }
 
     private TaskQueue.@Nullable Claim handoff(Batch reviewed,

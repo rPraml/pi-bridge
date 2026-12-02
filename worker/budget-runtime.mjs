@@ -6,6 +6,9 @@ import { ExecutionBudget, readPreviousBudget } from './execution-budget.mjs';
 const varName = 'PI_BRIDGE_CODING_LIMITS';
 const previousRaw = process.env.PI_BRIDGE_PREVIOUS_BUDGET;
 const durable = process.env.PI_BRIDGE_DURABLE_SESSION === '1';
+const accountHash = process.env.PI_BRIDGE_CODEX_ACCOUNT_HASH;
+delete process.env.PI_BRIDGE_CODEX_ACCOUNT_HASH;
+if (durable && !/^[0-9a-f]{64}$/.test(accountHash ?? '')) throw new Error('Missing authorized Codex account');
 delete process.env.PI_BRIDGE_PREVIOUS_BUDGET;
 delete process.env.PI_BRIDGE_DURABLE_SESSION;
 if (previousRaw !== undefined && !process.env[varName]) throw new Error('Missing coding limits for probe');
@@ -20,7 +23,7 @@ if (process.env[varName]) {
     const fd = openSync('/dispatch-budget', constants.O_WRONLY | constants.O_NOFOLLOW);
     const clock = () => Math.floor(performance.now());
     const budget = new ExecutionBudget(limits, {
-        clock, durable, previous: readPreviousBudget(previousRaw), workspace: () => workspaceFingerprint(base),
+        clock, durable, accountHash, previous: readPreviousBudget(previousRaw), workspace: () => workspaceFingerprint(base),
         persist(state) {
             const bytes = Buffer.from(JSON.stringify({version: 1, ...state}));
             // Single writer on a pre-created inode. An interrupted write is

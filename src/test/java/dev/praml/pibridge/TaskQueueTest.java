@@ -68,14 +68,28 @@ class TaskQueueTest {
     @Test
     void migratesAndReopensWithoutDuplicatesAndRejectsNewerSchema() throws Exception {
         assertTrue(Files.size(temp.resolve("queue space ?#%é").resolve(QueueDatabase.DB_NAME)) > 0);
-        assertEquals(8, scalar(database, "PRAGMA user_version"));
+        assertEquals(9, scalar(database, "PRAGMA user_version"));
         var submitted = queue.submit("key", null, "synthetic");
         var reopened = new TaskQueue(new QueueDatabase(temp.resolve("queue space ?#%é")));
         assertEquals(submitted, reopened.status(submitted.id()).task());
         assertEquals(List.of(QUEUED), states(submitted.id()));
-        sql(database, "PRAGMA user_version = 9");
+        sql(database, "PRAGMA user_version = 10");
         assertEquals(SCHEMA, assertThrows(TaskQueue.Refusal.class, () -> new TaskQueue(database)).kind);
+        assertEquals(10, scalar(database, "PRAGMA user_version"));
+    }
+
+    @Test
+    void upgradesVersionEightWithoutReclassifyingSupervisedCheckpoints() throws Exception {
+        var claim = githubClaim();
+        queue.transaction(true, c -> {
+            QuotaState.start(c, claim.id(), new QuotaState.Plan("slot", "group", "fixture/demo", 7, "digest", "scope"));
+            return null;
+        });
+        sql(database, "ALTER TABLE quota_task DROP COLUMN automatic");
+        sql(database, "PRAGMA user_version = 8");
+        queue = new TaskQueue(database);
         assertEquals(9, scalar(database, "PRAGMA user_version"));
+        assertEquals(0, scalar(database, "SELECT automatic FROM quota_task"));
     }
 
     @Test
@@ -104,7 +118,7 @@ class TaskQueueTest {
         dropCheckpointColumns();
         sql(database, "PRAGMA user_version = 5");
         queue = new TaskQueue(database);
-        assertEquals(8, scalar(database, "PRAGMA user_version"));
+        assertEquals(9, scalar(database, "PRAGMA user_version"));
         assertEquals("x", queue.status(previous.id(), true).verificationOutput());
         assertNull(queue.status(previous.id(), false, true).executionCheckpoint());
 
@@ -247,7 +261,7 @@ class TaskQueueTest {
         var results = together(jobs);
         assertEquals(1, new HashSet<>(results).size());
         var reopened = new QueueDatabase(fresh);
-        assertEquals(8, scalar(reopened, "PRAGMA user_version"));
+        assertEquals(9, scalar(reopened, "PRAGMA user_version"));
         assertEquals(1, scalar(reopened, "SELECT count(*) FROM audit"));
     }
 

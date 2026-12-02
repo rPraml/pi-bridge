@@ -23,7 +23,7 @@ const fixtureFetch = async (url, opts) => {
     const bytes = Buffer.from(await new Response(opts.body).arrayBuffer());
     const body = JSON.parse(opts.headers.get('content-encoding') === 'zstd' ? zstdDecompressSync(bytes) : bytes);
     const context = JSON.stringify(body.input);
-    assert.equal((context.match(/quota fixture (?:ordinary|edited|crash|cancel|limit|lost|moved|revoked|interrupted|switched)/g) || []).length, 1);
+    assert.equal((context.match(/quota fixture (?:ordinary|edited|crash|cancel|limit|lost|moved|revoked|interrupted|switched|missing|torn)/g) || []).length, 1);
     const turn = budget.state.requests;
     if (turn === 1) {
         return tool('first', `printf 'first\\n' >> effects; printf 'ignored\\n' > progress.ignored; printf 'untracked\\n' > scratch.txt; \

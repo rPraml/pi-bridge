@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 
 const PROBE_MILLIS = 30_000;
 const PROBE_BYTES = 1024 * 1024;
@@ -77,7 +77,7 @@ async function readProviderError(response) {
 // A single trusted Pi process owns this ledger. A reservation is charged even if
 // the process dies before writing to the network. The host never replays it.
 export class ExecutionBudget {
-    constructor(limits, { clock, wallClock = Date.now, persist, warn = () => {}, workspace = () => null, previous, durable = false }) {
+    constructor(limits, { clock, wallClock = Date.now, persist, warn = () => {}, workspace = () => null, previous, durable = false, accountHash }) {
         this.limits = limits;
         this.clock = clock;
         this.wallClock = wallClock;
@@ -86,6 +86,7 @@ export class ExecutionBudget {
         this.warn = warn;
         this.workspace = workspace;
         this.durable = durable;
+        this.accountHash = accountHash;
         this.key = randomBytes(32);
         this.history = { request: [], tool: [] };
         this.warnings = new Set(previous?.warnings ?? []);
@@ -174,6 +175,13 @@ export class ExecutionBudget {
     clearProviderEvidence() {
         for (const key of ['providerFailure', 'providerStatus', 'providerCode', 'providerRetryAtMillis', 'providerAttemptKind']) {
             this.state[key] = null;
+        }
+    }
+
+    verifyAccount(account) {
+        if (this.accountHash !== undefined && (typeof account !== 'string' ||
+            createHash('sha256').update(account).digest('hex') !== this.accountHash)) {
+            this.stop('CODEX_ACCOUNT_CHANGED', 1, 0);
         }
     }
 
@@ -280,11 +288,12 @@ export class ExecutionBudget {
         const fields = ['input', 'output', 'cacheRead', 'cacheWrite'];
         // Codex initializes usage fields to zero before any response. Only count
         // a final snapshot when the wire stream actually supplied usage.
-        if (reported && fields.every(k => Number.isSafeInteger(usage?.[k]) && usage[k] >= 0)) {
+        const metered = reported && fields.every(k => Number.isSafeInteger(usage?.[k]) && usage[k] >= 0);
+        if (metered) {
             this.state.usageSamples++;
             for (const k of fields) this.state[k] = Math.min(Number.MAX_SAFE_INTEGER, this.state[k] + usage[k]);
         }
-        if (reported && Number.isFinite(usage?.cost?.total) && usage.cost.total > 0) {
+        if (metered && Number.isFinite(usage?.cost?.total) && usage.cost.total > 0) {
             this.state.costSamples++;
             this.state.cost += usage.cost.total;
         }
@@ -297,14 +306,15 @@ export class ExecutionBudget {
         }
 
         if (!success) return;
-        if (this.durable && this.state.usageSamples + this.state.quotaRejections !== this.state.completed) {
+        if (ticket.probe && (!ticket.terminal || this.state.providerFailure)) this.stop('PROBE_INCOMPLETE', 1, 0);
+        if ((ticket.probe && !metered) ||
+            (this.durable && this.state.usageSamples + this.state.quotaRejections !== this.state.completed)) {
             this.stop('UNMETERED_USAGE', this.state.usageSamples + this.state.quotaRejections, this.state.completed);
         }
         if (this.state.stop || this.state.providerFailure === 'QUOTA_EXHAUSTED') {
             throw new Error('pi-bridge execution stopped');
         }
         if (ticket.probe) {
-            if (!ticket.terminal || this.state.providerFailure) this.stop('PROBE_INCOMPLETE', 1, 0);
             this.state.probeSucceeded = true;
             this.save();
             this.probe = 'SUCCEEDED';
