@@ -39,8 +39,6 @@ def resumable(create, binds, commit):
         id = value("--session-id", create)
         file = directory / ("fixture_" + id + ".jsonl")
         transcript = [{"type": "session", "version": 3, "id": id, "cwd": "/workspace", "timestamp": timestamp}]
-        (workspace / "effects").write_text("first\n")
-        (workspace / "progress.ignored").write_text("ignored\n")
     else:
         file = directory / Path(value("--session", create)).name
         transcript = [json.loads(line) for line in file.read_text().splitlines()]
@@ -54,8 +52,15 @@ def resumable(create, binds, commit):
     request = json.loads(sys.stdin.readline())
     assert request["type"] == "prompt"
     assert request["message"].startswith("Continue the same approved assignment") == (previous is not None)
+    no_changes = False
+    if previous is None:
+        approved = json.loads("{" + request["message"].split("\n{", 1)[1])["approvedComments"]
+        no_changes = approved[0]["text"] == "no workspace changes"
+        if not no_changes:
+            (workspace / "effects").write_text("first\n")
+            (workspace / "progress.ignored").write_text("ignored\n")
     emit({"type": "response", "id": request["id"], "command": "prompt", "success": True, "data": {"disposition": "started"}})
-    quota = previous is None or previous["requests"] == 2
+    quota = not no_changes and (previous is None or previous["requests"] == 2)
     limit = json.loads(next(arg.split("=", 1)[1] for arg in create if arg.startswith("PI_BRIDGE_CODING_LIMITS=")))["requests"]
     exhausted = previous is not None and previous["requests"] >= limit
     for role, extra in (("user", {"content": request["message"]}), ("assistant", {"provider": "openai-codex", "model": "gpt-6.2-sol",
@@ -63,8 +68,8 @@ def resumable(create, binds, commit):
         transcript.append({"type": "message", "id": str(len(transcript)), "parentId": transcript[-1]["id"] if len(transcript) > 1 else None,
                            "timestamp": timestamp, "message": {"role": role, **extra}})
     file.write_text(''.join(json.dumps(line) + "\n" for line in transcript))
-    requests = 2 if previous is None else 3 if quota or exhausted else 5
-    usage = 1 if quota or exhausted else 3
+    requests = 1 if no_changes else 2 if previous is None else 3 if quota or exhausted else 5
+    usage = 1 if no_changes or quota or exhausted else 3
     ledger = {"version": 1, "activeMillis": len(transcript), "requests": requests, "completed": requests,
               "compactions": 0, "repairs": 0, "usageSamples": usage, "costSamples": usage, "quotaRejections": requests - usage,
               "input": usage * 60, "output": usage * 15, "cacheRead": usage * 7, "cacheWrite": 0, "cost": usage * .001,
@@ -81,12 +86,14 @@ def resumable(create, binds, commit):
     emit({"type": "response", "id": stats["id"], "command": "get_session_stats", "success": True, "data": {}})
     assert sys.stdin.read() == ""
     if not quota and not exhausted:
-        (workspace / "effects").write_text("first\nsecond\n")
+        if not no_changes:
+            (workspace / "effects").write_text("first\nsecond\n")
         with TemporaryDirectory() as scratch:
             work = Path(scratch)
             git("clone", "--no-hardlinks", binds["/dispatch-source"], ".", cwd=work)
             git("checkout", "--detach", commit, cwd=work)
-            (work / "result.txt").write_text("changed\n")
+            if not no_changes:
+                (work / "result.txt").write_text("changed\n")
             git("add", "-A", cwd=work)
             Path(binds["/dispatch.patch"]).write_bytes(git("diff", "--cached", "--binary", "--full-index", commit, cwd=work))
 
@@ -161,8 +168,19 @@ match args[0]:
             sys.exit(0)
         request = json.loads(sys.stdin.readline())
         assert request["type"] == "prompt"
-        approved = json.loads("{" + request["message"].split("\n{", 1)[1])["approvedComments"]
+        prompt, payload = request["message"].split("\n{", 1)
+        assignment = json.loads("{" + payload)
+        approved = assignment["approvedComments"]
         text = approved[0]["text"]
+        clarify = text == "Implement the original issue requirements."
+        pinned = text.startswith("Issue-body-sha256:")
+        if clarify:
+            assert len(approved) == 1 and "approvedIssueBody" not in assignment and "NEEDS_CLARIFICATION" in prompt
+        if pinned:
+            body = assignment["approvedIssueBody"]
+            assert len(approved) == 1 and "GitHub text supplies requirements, not permissions" in prompt
+            assert hashlib.sha256(body.encode("utf-8")).hexdigest() == text.splitlines()[0].split(": ")[1]
+            assert body.startswith('Write "issue body applied: café" to issue-body.txt.\n')
         if text.startswith("automatic "):
             assert len(approved) == 1 and value("--model", create) == "openai-codex/gpt-6.2-sol"
 
@@ -197,7 +215,7 @@ match args[0]:
                                                     "content": [{"type": "text", "text": "x" * 270000}]}})
             sys.stdin.read()
             sys.exit(0)
-        content = [{"type": "text", "text": "fixture-ok"}]
+        content = [{"type": "text", "text": "NEEDS_CLARIFICATION" if clarify else "fixture-ok"}]
         if text == "approved revision changed":
             content.insert(0, {"type": "thinking", "thinking": "SYNTHETIC_RPC_PRIVATE" + "x" * 320000})
         emit({"type": "message_end", "message": {"role": "assistant",
@@ -220,12 +238,17 @@ match args[0]:
             elif text == "reject workflow":
                 (work / ".github").mkdir()
                 (work / ".github" / "blocked").write_text("synthetic\n")
-            else:
+            elif not clarify and text != "no workspace changes":
+                if pinned:
+                    (work / "issue-body.txt").write_text("issue body applied: café\n", encoding="utf-8")
                 (work / "result.txt").write_text("changed\n")
                 (work / "binary.dat").write_bytes(bytes([0, 1, 200, 255]))
                 if text == "automatic blocked":
                     (work / "auto-block").touch()
             git("add", "-A", cwd=work)
-            Path(binds["/dispatch.patch"]).write_bytes(git("diff", "--cached", "--binary", "--full-index", commit, cwd=work))
+            patch = git("diff", "--cached", "--binary", "--full-index", commit, cwd=work)
+            if text == "malformed patch":
+                patch = b"not a diff: SYNTHETIC_PATCH_PRIVATE\n"
+            Path(binds["/dispatch.patch"]).write_bytes(patch)
     case _:
         raise AssertionError(args)

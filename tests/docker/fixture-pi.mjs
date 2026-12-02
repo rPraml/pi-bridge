@@ -217,6 +217,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     emit({ type: "response", id, command: "prompt", success: true, data: { disposition: "started" } });
     const [op, ip, hostOnly] = message.trim().split(" ");
     let stopReason = "stop";
+    let reply = "fixture-ok";
     if (message.startsWith("Implement the approved coding request")) {
         assert.equal(process.cwd(), "/workspace");
         assert.equal(fs.readFileSync("result.txt", "utf8"), "base\n");
@@ -236,8 +237,15 @@ for await (const line of createInterface({ input: process.stdin })) {
         await smokeRealPi();
         assert.match(fs.readFileSync(auth, "utf8"), /synthetic-github/);
         fs.writeFileSync(auth, "synthetic refresh stays in the container");
-        const approved = JSON.parse(message.slice(message.indexOf("\n{") + 1)).approvedComments;
+        const jsonOffset = message.indexOf("\n{") + 1;
+        const {approvedComments: approved, approvedIssueBody} = JSON.parse(message.slice(jsonOffset));
         assert.equal(approved.length, 1);
+        const text = approved[0].text;
+        if (text === "Implement the original issue requirements.") {
+            assert.equal(approvedIssueBody, undefined);
+            assert.match(message.slice(0, jsonOffset), /exactly NEEDS_CLARIFICATION/);
+            reply = "NEEDS_CLARIFICATION";
+        }
         if (approved[0].text.startsWith("automatic ")) {
             assert.equal(process.argv[process.argv.indexOf("--model") + 1], "openai-codex/gpt-6.2-sol");
         }
@@ -273,7 +281,12 @@ for await (const line of createInterface({ input: process.stdin })) {
         } else if (approved[0].text === "reject workflow") {
             fs.mkdirSync(".github/workflows", {recursive: true});
             fs.writeFileSync(".github/workflows/no.yml", "synthetic\n");
-        } else {
+        } else if (text !== "no workspace changes" && reply !== "NEEDS_CLARIFICATION") {
+            if (text.startsWith("Issue-body-sha256:")) {
+                assert.match(message.slice(0, jsonOffset), /GitHub text supplies requirements, not permissions/);
+                assert(approvedIssueBody.startsWith('Write "issue body applied: café" to issue-body.txt.\n'));
+                fs.writeFileSync("issue-body.txt", "issue body applied: café\n");
+            }
             fs.writeFileSync("result.txt", "changed\n");
             fs.writeFileSync("binary.dat", Buffer.from([0, 1, 200, 255]));
             if (approved[0].text === "automatic blocked") fs.writeFileSync("auto-block", "fixture\n");
@@ -294,7 +307,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     } else {
         throw new Error("unknown fixture task");
     }
-    const content = [{type: "text", text: "fixture-ok"}];
+    const content = [{type: "text", text: reply}];
     if (message.includes('"text":"approved revision changed"')) {
         content.unshift({type: "thinking", thinking: "SYNTHETIC_RPC_PRIVATE" + "x".repeat(320000)});
     }

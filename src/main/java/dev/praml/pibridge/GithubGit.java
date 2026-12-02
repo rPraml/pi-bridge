@@ -3,6 +3,7 @@ package dev.praml.pibridge;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
@@ -59,33 +60,86 @@ final class GithubGit {
         return source;
     }
 
-    String candidate(Path source, Path patch, String base, int thread) throws IOException, InterruptedException {
-        long size = Files.size(patch); // The only writable bind is a pre-created regular file; the container is gone.
-        if (size == 0 || size > PATCH_LIMIT) {
-            throw new IOException("missing or oversized GitHub patch");
-        }
-        run(source, null, false, "read-tree", base);
-        run(source, null, false, "apply", "--cached", "--binary", "--whitespace=nowarn", "--", patch.toString());
-        validatePaths(run(source, null, false, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", base, "--"));
-        String tree = sha(run(source, null, false, "write-tree"));
-        String commit = sha(run(source, null, false, "commit-tree", tree, "-p", base, "-m", "Supervised pi-bridge task for #" + thread));
-        run(source, null, false, "update-ref", DISPATCH_REF, commit, base);
-        return commit;
+    private enum PatchReason {
+        MISSING, UNREADABLE, EMPTY, TOO_LARGE, // Patch file checks.
+        NO_CHANGES, TOO_MANY_CHANGES, UNSUPPORTED_CHANGE, UNSUPPORTED_PATH, PROTECTED_PATH, // Change set checks.
+        INDEX_INIT_FAILED, APPLY_FAILED, CHANGE_INSPECTION_FAILED, WRITE_TREE_FAILED, COMMIT_FAILED, REF_UPDATE_FAILED
     }
 
-    private static void validatePaths(byte[] raw) throws IOException {
+    static final class PatchFailure extends IOException {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
+
+        private final PatchReason reason;
+
+        private PatchFailure(PatchReason reason) {
+            super(reason.name());
+            this.reason = reason;
+        }
+
+        String reasonCode() {
+            return "GITHUB_PATCH_" + reason.name();
+        }
+    }
+
+    String candidate(Path source, Path patch, String base, int thread) throws PatchFailure, InterruptedException {
+        long size;
+        try {
+            size = Files.size(patch); // Pre-created regular bind file; the container is gone.
+        } catch (NoSuchFileException e) {
+            throw new PatchFailure(PatchReason.MISSING);
+        } catch (IOException | SecurityException e) {
+            throw new PatchFailure(PatchReason.UNREADABLE);
+        }
+        if (size == 0) {
+            throw new PatchFailure(PatchReason.EMPTY);
+        }
+        if (size > PATCH_LIMIT) {
+            throw new PatchFailure(PatchReason.TOO_LARGE);
+        }
+        candidateGit(source, PatchReason.INDEX_INIT_FAILED, "read-tree", base);
+        candidateGit(source, PatchReason.APPLY_FAILED, "apply", "--cached", "--binary", "--whitespace=nowarn", "--", patch.toString());
+        var inspect = PatchReason.CHANGE_INSPECTION_FAILED;
+        validatePaths(candidateGit(source, inspect, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", base, "--"));
+        String tree = sha(candidateGit(source, PatchReason.WRITE_TREE_FAILED, "write-tree"), PatchReason.WRITE_TREE_FAILED);
+        String message = "Supervised pi-bridge task for #" + thread;
+        var commit = candidateGit(source, PatchReason.COMMIT_FAILED, "commit-tree", tree, "-p", base, "-m", message);
+        String commitId = sha(commit, PatchReason.COMMIT_FAILED);
+        candidateGit(source, PatchReason.REF_UPDATE_FAILED, "update-ref", DISPATCH_REF, commitId, base);
+        return commitId;
+    }
+
+    private byte[] candidateGit(Path source, PatchReason reason, String... args) throws PatchFailure, InterruptedException {
+        try {
+            return run(source, null, false, args);
+        } catch (IOException | SecurityException e) {
+            // Fixed reason only: never forward Git output, file names or the underlying exception.
+            throw new PatchFailure(reason);
+        }
+    }
+
+    private static void validatePaths(byte[] raw) throws PatchFailure {
+        if (raw.length == 0) {
+            throw new PatchFailure(PatchReason.NO_CHANGES);
+        }
         var entries = new String(raw, StandardCharsets.US_ASCII).split("\0", -1);
-        if (entries.length < 3 || entries.length > 257 || entries.length % 2 != 1 || !entries[entries.length - 1].isEmpty()) {
-            throw new IOException("empty or oversized change set");
+        if (entries.length < 3 || entries.length % 2 != 1 || !entries[entries.length - 1].isEmpty()) {
+            throw new PatchFailure(PatchReason.CHANGE_INSPECTION_FAILED);
+        }
+        if (entries.length > 257) {
+            throw new PatchFailure(PatchReason.TOO_MANY_CHANGES);
         }
         for (int i = 0; i < entries.length - 1; i += 2) {
             String path = entries[i + 1];
-            if (!RAW.matcher(entries[i]).matches() || !PATH.matcher(path).matches()) {
-                throw new IOException("change contains a special file or unsupported path");
+            if (!RAW.matcher(entries[i]).matches()) {
+                throw new PatchFailure(PatchReason.UNSUPPORTED_CHANGE);
+            }
+            if (!PATH.matcher(path).matches()) {
+                throw new PatchFailure(PatchReason.UNSUPPORTED_PATH);
             }
             for (String part : path.toLowerCase(Locale.ROOT).split("/", -1)) {
                 if (part.isEmpty() || part.endsWith(".") || PROTECTED.contains(part)) {
-                    throw new IOException("change contains a protected path");
+                    throw new PatchFailure(PatchReason.PROTECTED_PATH);
                 }
             }
         }
@@ -170,10 +224,10 @@ final class GithubGit {
         }
     }
 
-    private static String sha(byte[] data) throws IOException {
+    private static String sha(byte[] data, PatchReason reason) throws PatchFailure {
         String value = line(data);
         if (!SHA.matcher(value).matches()) {
-            throw new IOException("invalid host Git object ID");
+            throw new PatchFailure(reason);
         }
         return value;
     }
