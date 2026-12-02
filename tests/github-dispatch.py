@@ -493,6 +493,8 @@ def automatic(work, server, env, bridge, image, config, auth, credentials, base,
             item["reactions"] = {"+1": 1}
             server.routes[path + "/reactions"] = [{"id": number + 500, "content": "+1", "user": FIXTURE["ALICE"],
                                                    "created_at": ts(offset + 1)}]
+        elif unapproved:
+            item["reactions"] = {"+1": 0}
         listing.append(item)
         server.routes.update({REPO + "/issues/comments": list(listing), REPO + "/issues/7/comments": list(listing), path: item})
         return path
