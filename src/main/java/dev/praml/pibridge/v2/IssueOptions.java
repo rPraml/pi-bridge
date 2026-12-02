@@ -13,14 +13,15 @@ import java.util.regex.Pattern;
  * Callers must authenticate/authorize a comment BEFORE parsing it.
  */
 public record IssueOptions(String model, String thinking, Boolean review, BigDecimal budgetUsd, String prompt) {
-    private static final Pattern DIRECTIVE =
-            Pattern.compile("^(model|thinking|review|budget):[ \\t]*(.*?)[ \\t]*$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DIRECTIVE = Pattern.compile("^(model|thinking|review|budget):[ \\t]*(.*?)[ \\t]*$", Pattern.CASE_INSENSITIVE);
     private static final Pattern MODEL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._/-]{0,127}");
     private static final Pattern FENCE = Pattern.compile("^ {0,3}(`{3,}|~{3,}).*$");
     private static final List<String> THINKING = List.of("off", "minimal", "low", "medium", "high", "xhigh");
 
     public static IssueOptions parse(String approvedText) {
-        if (approvedText == null) throw new IllegalArgumentException("approvedText");
+        if (approvedText == null) {
+            throw new IllegalArgumentException("approvedText");
+        }
         String model = null;
         String thinking = null;
         Boolean review = null;
@@ -36,8 +37,9 @@ public record IssueOptions(String model, String thinking, Boolean review, BigDec
                 if (fence == 0) {
                     fence = marks.charAt(0);
                     fenceLength = marks.length();
-                } else if (marks.charAt(0) == fence && marks.length() >= fenceLength
-                        && line.trim().matches(Pattern.quote(marks) + "[ \\t]*")) {
+                } else if (marks.charAt(0) == fence && marks.length() >= fenceLength && line
+                        .trim()
+                        .matches(Pattern.quote(marks) + "[ \\t]*")) {
                     fence = 0;
                     fenceLength = 0;
                 }
@@ -55,15 +57,21 @@ public record IssueOptions(String model, String thinking, Boolean review, BigDec
             }
             String key = m.group(1).toLowerCase(Locale.ROOT);
             String value = m.group(2).trim();
-            if (value.isEmpty()) throw new IllegalArgumentException("Missing " + key + " value");
+            if (value.isEmpty()) {
+                throw new IllegalArgumentException("Missing " + key + " value");
+            }
             switch (key) {
                 case "model" -> {
-                    if (!MODEL.matcher(value).matches()) throw new IllegalArgumentException("Invalid model");
+                    if (!MODEL.matcher(value).matches()) {
+                        throw new IllegalArgumentException("Invalid model");
+                    }
                     model = value;
                 }
                 case "thinking" -> {
                     thinking = value.toLowerCase(Locale.ROOT);
-                    if (!THINKING.contains(thinking)) throw new IllegalArgumentException("Invalid thinking");
+                    if (!THINKING.contains(thinking)) {
+                        throw new IllegalArgumentException("Invalid thinking");
+                    }
                 }
                 case "review" -> review = switch (value.toLowerCase(Locale.ROOT)) {
                     case "yes", "true" -> true;

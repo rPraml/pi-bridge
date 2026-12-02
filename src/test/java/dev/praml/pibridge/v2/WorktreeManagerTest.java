@@ -1,5 +1,6 @@
 package dev.praml.pibridge.v2;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
@@ -12,15 +13,15 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class WorktreeManagerTest {
-    @TempDir Path temp;
+    @TempDir
+    Path temp;
 
     private void run(Path directory, String... args) throws Exception {
         var cmd = new java.util.ArrayList<String>();
         cmd.add("git");
         cmd.addAll(java.util.List.of(args));
-        var process = new ProcessBuilder(cmd).directory(directory.toFile())
-                .redirectErrorStream(true).start();
-        String output = new String(process.getInputStream().readAllBytes());
+        var process = new ProcessBuilder(cmd).directory(directory.toFile()).redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         assertTrue(process.waitFor(15, TimeUnit.SECONDS), "git timed out");
         assertEquals(0, process.exitValue(), output);
     }

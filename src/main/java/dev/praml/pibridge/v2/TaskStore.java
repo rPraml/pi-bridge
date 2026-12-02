@@ -19,19 +19,20 @@ import java.util.UUID;
  */
 public final class TaskStore implements AutoCloseable {
     public enum State {
-        PENDING, RUNNING, WAITING_INPUT, WAITING_QUOTA, WAITING_BUDGET,
-        REVIEWING, DONE, FAILED, CLEANUP_PENDING, CLOSED
+        PENDING, RUNNING, WAITING_INPUT, WAITING_QUOTA, WAITING_BUDGET, REVIEWING, DONE, FAILED, CLEANUP_PENDING, CLOSED
     }
 
-    public record Task(UUID id, String repository, long issueNumber, State state,
-                       String branch, String worktree, String sessionPath, Long prNumber) {
+    public record Task(UUID id, String repository, long issueNumber, State state, String branch, String worktree, String sessionPath,
+                       Long prNumber) {
     }
 
     private final Connection connection;
 
     public TaskStore(Path database) throws SQLException, IOException {
         Path normalized = database.toAbsolutePath().normalize();
-        if (normalized.getParent() == null) throw new IllegalArgumentException("Invalid database path");
+        if (normalized.getParent() == null) {
+            throw new IllegalArgumentException("Invalid database path");
+        }
         Files.createDirectories(normalized.getParent());
         connection = DriverManager.getConnection("jdbc:sqlite:" + normalized);
         try (Statement statement = connection.createStatement()) {
@@ -55,8 +56,7 @@ public final class TaskStore implements AutoCloseable {
     }
 
     public Task create(String repository, long issueNumber, String branch, Path worktree) throws SQLException {
-        if (repository == null || !repository.matches("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-                || issueNumber <= 0 || branch == null || branch.isBlank() || worktree == null) {
+        if (repository == null || !repository.matches("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+") || issueNumber <= 0 || branch == null || branch.isBlank() || worktree == null) {
             throw new IllegalArgumentException("Invalid task identity");
         }
         UUID id = UUID.randomUUID();
@@ -86,8 +86,7 @@ public final class TaskStore implements AutoCloseable {
     }
 
     public Optional<Task> find(String repository, long issueNumber) throws SQLException {
-        try (PreparedStatement p = connection.prepareStatement(
-                "SELECT * FROM v2_tasks WHERE repository=? AND issue_number=?")) {
+        try (PreparedStatement p = connection.prepareStatement("SELECT * FROM v2_tasks WHERE repository=? AND issue_number=?")) {
             p.setString(1, repository);
             p.setLong(2, issueNumber);
             try (ResultSet rs = p.executeQuery()) {
@@ -97,8 +96,7 @@ public final class TaskStore implements AutoCloseable {
     }
 
     public boolean transition(UUID id, State expected, State next) throws SQLException {
-        try (PreparedStatement p = connection.prepareStatement(
-                "UPDATE v2_tasks SET state=?, updated_at=? WHERE id=? AND state=?")) {
+        try (PreparedStatement p = connection.prepareStatement("UPDATE v2_tasks SET state=?, updated_at=? WHERE id=? AND state=?")) {
             p.setString(1, next.name());
             p.setString(2, Instant.now().toString());
             p.setString(3, id.toString());
@@ -115,31 +113,32 @@ public final class TaskStore implements AutoCloseable {
     }
 
     public void setPullRequest(UUID id, long number) throws SQLException {
-        if (number <= 0) throw new IllegalArgumentException("Invalid PR number");
+        if (number <= 0) {
+            throw new IllegalArgumentException("Invalid PR number");
+        }
         updateReference(id, "pr_number", number);
     }
 
     private void updateReference(UUID id, String column, Object value) throws SQLException {
         // Column is selected only from the two fixed constants above.
-        try (PreparedStatement p = connection.prepareStatement(
-                "UPDATE v2_tasks SET " + column + "=?, updated_at=? WHERE id=?")) {
+        try (PreparedStatement p = connection.prepareStatement("UPDATE v2_tasks SET " + column + "=?, updated_at=? WHERE id=?")) {
             p.setObject(1, value);
             p.setString(2, Instant.now().toString());
             p.setString(3, id.toString());
-            if (p.executeUpdate() != 1) throw new SQLException("Unknown task");
+            if (p.executeUpdate() != 1) {
+                throw new SQLException("Unknown task");
+            }
         }
     }
 
     private static Task read(ResultSet rs) throws SQLException {
         long pr = rs.getLong("pr_number");
         Long prNumber = rs.wasNull() ? null : pr;
-        return new Task(UUID.fromString(rs.getString("id")), rs.getString("repository"),
-                rs.getLong("issue_number"), State.valueOf(rs.getString("state")),
-                rs.getString("branch"), rs.getString("worktree"), rs.getString("session_path"),
-                prNumber);
+        return new Task(UUID.fromString(rs.getString("id")), rs.getString("repository"), rs.getLong("issue_number"), State.valueOf(rs.getString("state")), rs.getString("branch"), rs.getString("worktree"), rs.getString("session_path"), prNumber);
     }
 
-    @Override public void close() throws SQLException {
+    @Override
+    public void close() throws SQLException {
         connection.close();
     }
 }

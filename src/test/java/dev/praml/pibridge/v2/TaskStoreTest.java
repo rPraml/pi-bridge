@@ -10,7 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TaskStoreTest {
-    @TempDir Path temp;
+    @TempDir
+    Path temp;
 
     @Test
     void createsAndResumesWithoutMigratingLegacySchema() throws Exception {
@@ -20,8 +21,7 @@ class TaskStoreTest {
             var task = store.create("rPraml/pi-bridge", 30, "pi-bridge/issue-30", temp.resolve("issue-30"));
             id = task.id();
             assertEquals(TaskStore.State.PENDING, task.state());
-            assertThrows(java.sql.SQLException.class, () ->
-                    store.create("rPraml/pi-bridge", 30, "duplicate", temp.resolve("another")));
+            assertThrows(java.sql.SQLException.class, () -> store.create("rPraml/pi-bridge", 30, "duplicate", temp.resolve("another")));
             assertTrue(store.transition(id, TaskStore.State.PENDING, TaskStore.State.RUNNING));
             assertFalse(store.transition(id, TaskStore.State.PENDING, TaskStore.State.FAILED));
             store.setSession(id, temp.resolve("session.jsonl").toString());

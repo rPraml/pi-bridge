@@ -17,7 +17,7 @@ class IssueOptionsTest {
                 thinking: high
                 review: no
                 budget: 20
-
+                
                 Implement OAuth2.
                 """);
         assertEquals("gpt-6.2sol", options.model());
