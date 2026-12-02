@@ -49,11 +49,27 @@ class WorktreeManagerTest {
         assertTrue(Files.isRegularFile(worktree.resolve("README.md")));
         assertEquals("pi-bridge/issue-30", manager.branch(30));
         Files.writeString(worktree.resolve("dirty.txt"), "uncommitted");
+        assertThrows(java.io.IOException.class, () -> manager.reconcile(30, true));
+        assertTrue(Files.exists(worktree.resolve("dirty.txt")), "Missing remote does not discard local files");
+        run(seed, "switch", "-c", manager.branch(30));
+        Files.writeString(seed.resolve("README.md"), "authoritative remote");
+        run(seed, "commit", "-am", "remote change");
+        run(seed, "push", "origin", manager.branch(30));
+        run(worktree, "config", "user.email", "test@example.invalid");
+        run(worktree, "config", "user.name", "Test");
+        Files.writeString(worktree.resolve("README.md"), "local conflict");
+        run(worktree, "commit", "-am", "local change");
+        assertThrows(IllegalStateException.class, () -> manager.reconcile(30, false));
+        manager.reconcile(30, true);
+        assertEquals("authoritative remote", Files.readString(worktree.resolve("README.md")));
+        assertFalse(Files.exists(worktree.resolve("dirty.txt")));
+        Files.writeString(worktree.resolve("dirty.txt"), "uncommitted");
         assertThrows(IllegalStateException.class, () -> manager.cleanup(30, false, true));
         assertThrows(IllegalStateException.class, () -> manager.cleanup(30, true, false));
         manager.cleanup(30, true, true);
         assertFalse(Files.exists(worktree));
         manager.cleanup(30, true, true); // idempotent
+        run(seed, "ls-remote", "--exit-code", "origin", "refs/heads/" + manager.branch(30));
     }
 
     @Test

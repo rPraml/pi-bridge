@@ -10,6 +10,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -56,7 +58,8 @@ public final class TaskStore implements AutoCloseable {
     }
 
     public Task create(String repository, long issueNumber, String branch, Path worktree) throws SQLException {
-        if (repository == null || !repository.matches("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+") || issueNumber <= 0 || branch == null || branch.isBlank() || worktree == null) {
+        boolean validRepository = repository != null && repository.matches("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+");
+        if (!validRepository || issueNumber <= 0 || branch == null || branch.isBlank() || worktree == null) {
             throw new IllegalArgumentException("Invalid task identity");
         }
         UUID id = UUID.randomUUID();
@@ -91,6 +94,22 @@ public final class TaskStore implements AutoCloseable {
             p.setLong(2, issueNumber);
             try (ResultSet rs = p.executeQuery()) {
                 return rs.next() ? Optional.of(read(rs)) : Optional.empty();
+            }
+        }
+    }
+
+    public List<Task> cleanupCandidates(String repository) throws SQLException {
+        try (PreparedStatement p = connection.prepareStatement("""
+                SELECT * FROM v2_tasks WHERE repository=? AND pr_number IS NOT NULL
+                  AND state IN ('DONE','CLEANUP_PENDING') ORDER BY issue_number
+                """)) {
+            p.setString(1, repository);
+            try (ResultSet rs = p.executeQuery()) {
+                var result = new ArrayList<Task>();
+                while (rs.next()) {
+                    result.add(read(rs));
+                }
+                return List.copyOf(result);
             }
         }
     }
@@ -134,7 +153,13 @@ public final class TaskStore implements AutoCloseable {
     private static Task read(ResultSet rs) throws SQLException {
         long pr = rs.getLong("pr_number");
         Long prNumber = rs.wasNull() ? null : pr;
-        return new Task(UUID.fromString(rs.getString("id")), rs.getString("repository"), rs.getLong("issue_number"), State.valueOf(rs.getString("state")), rs.getString("branch"), rs.getString("worktree"), rs.getString("session_path"), prNumber);
+        var id = UUID.fromString(rs.getString("id"));
+        var state = State.valueOf(rs.getString("state"));
+        String repository = rs.getString("repository");
+        long issue = rs.getLong("issue_number");
+        String branch = rs.getString("branch");
+        String worktree = rs.getString("worktree");
+        return new Task(id, repository, issue, state, branch, worktree, rs.getString("session_path"), prNumber);
     }
 
     @Override
