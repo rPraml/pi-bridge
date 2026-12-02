@@ -1,4 +1,4 @@
-package dev.praml.pibridge.v2;
+package dev.praml.pibridge;
 
 import java.math.BigDecimal;
 import org.junit.jupiter.api.Test;
@@ -40,7 +40,7 @@ class IssueOptionsTest {
                 review: no
                 """);
         assertNull(options.model());
-        assertFalse(options.review());
+        assertEquals(false, options.review());
         assertTrue(options.prompt().contains("model: wrong-example"));
         assertTrue(options.prompt().contains("The value model: also"));
     }

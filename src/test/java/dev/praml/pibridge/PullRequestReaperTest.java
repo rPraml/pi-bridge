@@ -1,7 +1,5 @@
 package dev.praml.pibridge;
 
-import dev.praml.pibridge.v2.TaskStore;
-import dev.praml.pibridge.v2.WorktreeManager;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;

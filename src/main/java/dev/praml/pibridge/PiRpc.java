@@ -102,6 +102,10 @@ final class PiRpc implements AutoCloseable {
         writer = Thread.ofVirtual().name("pi-stdin").start(this::writeStdin);
     }
 
+    long pid() {
+        return process.pid();
+    }
+
     synchronized Ticket request(Command command, @Nullable String message) throws RpcFailure {
         checkFailure();
         if (finishing) {

@@ -1,4 +1,4 @@
-package dev.praml.pibridge.v2;
+package dev.praml.pibridge;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -50,17 +50,103 @@ public final class WorktreeManager {
      * Create a fresh worktree from the latest fetched remote default branch.
      */
     public Path create(int issue, String defaultBranch) throws IOException, InterruptedException {
+        return prepare(issue, plan(issue, defaultBranch));
+    }
+
+    /**
+     * Read a base commit before any task branch or checkout is created.
+     */
+    public String plan(int issue, String defaultBranch) throws IOException, InterruptedException {
         boolean validRef = defaultBranch.matches("[A-Za-z0-9][A-Za-z0-9._/-]{0,127}");
         if (!validRef || defaultBranch.contains("..") || defaultBranch.endsWith("/") || defaultBranch.contains("//")) {
             throw new IllegalArgumentException("Invalid default branch");
         }
-        Path target = path(issue);
-        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Worktree already exists: " + target);
+        if (Files.exists(path(issue), LinkOption.NOFOLLOW_LINKS) || localRef(issue).findAny().isPresent() || registered(issue)) {
+            throw new IOException("Task checkout or branch already exists before preparation intent");
         }
-        String commit = fetch(defaultBranch);
-        git(repository, "worktree", "add", "-b", branch(issue), target.toString(), commit);
+        return fetch(defaultBranch);
+    }
+
+    /**
+     * Reuse a completed checkout or attach the branch left by a partial Git operation.
+     */
+    public Path prepare(int issue, String commit) throws IOException, InterruptedException {
+        if (!commit.matches("[0-9a-f]{40}|[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Expected a commit OID");
+        }
+        Path target = path(issue);
+        if (registered(issue)) {
+            verify(issue);
+            if (!commit.equals(git(target, "rev-parse", "HEAD").strip())) {
+                throw new IOException("Prepared checkout differs from the persisted base");
+            }
+        } else if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Task checkout is not registered");
+        } else {
+            var ref = localRef(issue).findFirst();
+            if (ref.isEmpty()) {
+                git(repository, "worktree", "add", "-b", branch(issue), target.toString(), commit);
+            } else if (ref.get().equals("refs/heads/" + branch(issue) + " " + commit)) {
+                git(repository, "worktree", "add", target.toString(), branch(issue));
+            } else {
+                throw new IOException("Task branch differs from the persisted base");
+            }
+            verify(issue);
+        }
+        if (!git(target, "status", "--porcelain", "--untracked-files=all").isEmpty()) {
+            throw new IOException("Prepared checkout is incomplete or dirty");
+        }
         return target;
+    }
+
+    public void verify(int issue) throws IOException, InterruptedException {
+        Path target = path(issue);
+        if (!registered(issue) || !Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS) || !target
+                .toString()
+                .equals(git(target, "rev-parse", "--show-toplevel").strip()) || !git(target, "ls-files", "--unmerged").isEmpty()) {
+            throw new IOException("Expected a registered task checkout without unmerged files");
+        }
+    }
+
+    public void verifyRecoveryBase(int issue, String base) throws IOException, InterruptedException {
+        verify(issue);
+        if (!base.matches("[0-9a-f]{40}|[0-9a-f]{64}") || !base.equals(git(path(issue), "merge-base", base, "HEAD").strip())) {
+            throw new IOException("Task checkout no longer descends from the persisted base");
+        }
+    }
+
+    public void verifyOrigin(String repositorySlug) throws IOException, InterruptedException {
+        String origin = git(repository, "config", "--get-all", "remote.origin.url").strip();
+        if (origin.endsWith(".git")) {
+            origin = origin.substring(0, origin.length() - 4);
+        }
+        var prefixes = List.of("git@github.com:", "https://github.com/", "ssh://git@github.com/");
+        String observed = origin;
+        if (prefixes.stream().map(prefix -> prefix + repositorySlug).noneMatch(observed::equalsIgnoreCase)) {
+            throw new IOException("Base clone origin does not match the configured GitHub repository");
+        }
+    }
+
+    public boolean remoteBranchExists(int issue) throws IOException, InterruptedException {
+        return !remoteCommit(branch(issue)).isEmpty();
+    }
+
+    private String remoteCommit(String branch) throws IOException, InterruptedException {
+        String ref = "refs/heads/" + branch;
+        String result = git(repository, "ls-remote", "--refs", "origin", ref).strip();
+        if (result.isEmpty()) {
+            return "";
+        }
+        var fields = result.split("\\t", -1);
+        if (fields.length != 2 || !fields[1].equals(ref) || !fields[0].matches("[0-9a-f]{40}|[0-9a-f]{64}")) {
+            throw new IOException("Unexpected Git remote ref response");
+        }
+        return fields[0];
+    }
+
+    private java.util.stream.Stream<String> localRef(int issue) throws IOException, InterruptedException {
+        String ref = "refs/heads/" + branch(issue);
+        return git(repository, "for-each-ref", "--format=%(refname) %(objectname)", ref).lines();
     }
 
     /**
@@ -119,10 +205,14 @@ public final class WorktreeManager {
     }
 
     private String fetch(String branch) throws IOException, InterruptedException {
+        String expected = remoteCommit(branch);
+        if (expected.isEmpty()) {
+            throw new IOException("Expected Git remote branch does not exist");
+        }
         git(repository, "fetch", "--no-tags", "--no-recurse-submodules", "origin", "refs/heads/" + branch);
         String commit = git(repository, "rev-parse", "--verify", "FETCH_HEAD^{commit}").strip();
-        if (!commit.matches("[0-9a-f]{40}|[0-9a-f]{64}")) {
-            throw new IOException("Git did not return a commit OID");
+        if (!expected.equals(commit)) {
+            throw new IOException("Fetched commit differs from observed remote head");
         }
         return commit;
     }

@@ -1,4 +1,4 @@
-package dev.praml.pibridge.v2;
+package dev.praml.pibridge;
 
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
@@ -31,7 +31,7 @@ class TaskStoreTest {
             var task = reopened.get(id).orElseThrow();
             assertEquals(TaskStore.State.RUNNING, task.state());
             assertEquals(36L, task.prNumber());
-            assertTrue(task.sessionPath().endsWith("session.jsonl"));
+            assertEquals(temp.resolve("session.jsonl").toString(), task.sessionPath());
             assertEquals(id, reopened.find("rPraml/pi-bridge", 30).orElseThrow().id());
         }
     }

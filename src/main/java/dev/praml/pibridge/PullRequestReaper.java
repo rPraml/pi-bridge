@@ -1,7 +1,5 @@
 package dev.praml.pibridge;
 
-import dev.praml.pibridge.v2.TaskStore;
-import dev.praml.pibridge.v2.WorktreeManager;
 import java.io.IOException;
 import java.sql.SQLException;
 import tools.jackson.databind.JsonNode;
@@ -44,7 +42,10 @@ final class PullRequestReaper {
             if (!branch.equals(task.branch()) || !path.equals(task.worktree())) {
                 throw new IOException("Task worktree does not match the configured checkout");
             }
-            long number = task.prNumber();
+            Long number = task.prNumber();
+            if (number == null) {
+                throw new IOException("Cleanup candidate has no pull request number");
+            }
             var pr = pullRequests.get("/repos/" + repository + "/pulls/" + number);
             if (!isClosed(pr, number, branch)) {
                 continue;

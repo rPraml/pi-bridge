@@ -1,8 +1,8 @@
 # pi-bridge 2.0 – agreed MVP
 
 Status: implementation in progress. PR [#36](https://github.com/rPraml/pi-bridge/pull/36)
-contains tested v2 components, not an installable v2 dispatcher. The current CLI
-still starts v1 commands; do not start the old dispatcher.
+contains tested v2 components and an explicit, local foreground coordinator,
+not an installable v2 dispatcher. Do not start the old dispatcher.
 
 ## Operating model
 - Dedicated host account `pi-agent`, normal local Pi installation and developer
@@ -33,7 +33,7 @@ still starts v1 commands; do not start the old dispatcher.
 - Old Docker/budget/checkpoint classes and docs may be removed; no live v1
   service needs compatibility.
 
-## Implemented components (not yet wired to dispatch)
+## Implemented components
 
 - `IssueOptions` parses standalone directives outside fenced blocks. It does not
   authenticate input or enforce local model policy; its caller must pass a
@@ -61,19 +61,68 @@ still starts v1 commands; do not start the old dispatcher.
   registered task worktree only after fetching the existing task branch. A
   missing remote task branch is not authority to delete unpublished work.
 
+## Local coordinator and recovery
+
+The experimental `coordinator run` command handles one explicitly selected local task in
+the foreground. It does **not** read assignments from GitHub, publish, schedule
+review, check quota or run the reaper. Use trusted configuration and input;
+native Pi code has the permissions of the dedicated Linux account. Instructions
+to work locally are not enforcement against tools making remote writes.
+
+```text
+coordinator run ROOT CLONE OWNER/REPO REPO-ID BASE-BRANCH PI AGENT-DIR PROVIDER MODEL THINKING ISSUE [--submit|--confirm-stopped]
+```
+
+- Use one canonical mode-0700 `ROOT` per installation on a local filesystem,
+  and one dedicated trusted Git clone for that root. Do not share the clone with
+  another installation or replace the lock file. Configure a GitHub origin and
+  the numeric repository ID. The same paths, repository, branch and Pi profile
+  must be supplied on restart. The v2 database and transcripts are private
+  plaintext; never put secrets in assignments. No v1 queue migration is used.
+- `--submit` reads a trusted assignment from stdin. Repeating the exact
+  submission for the same issue reuses the task; a different payload is
+  refused. Omit the option after restart to drive the already recorded task.
+  The Linux file lock is held from before opening SQLite until after process
+  cleanup and database close. SIGTERM interrupts the foreground caller; a clean
+  observed Pi shutdown records `INTERRUPTED`. If shutdown cannot be verified,
+  the durable in-flight state is retained.
+- `PENDING → PREPARING → STARTING → RUNNING → DONE/FAILED`: persist the
+  fetched base and boot ID before creating a worktree. Record the boot ID for
+  each launch and the exact session path and Pi PID **before** sending a prompt. A branch
+  left by an interrupted preparation is reused only at the recorded base.
+  A partial or conflicting checkout, or one no longer based on the recorded
+  commit, is never silently reset. SQLite changes
+  are atomic; no transaction spans Git, GitHub or Pi I/O.
+- GitHub reconciliation is read-only. Verify the configured repository identity
+  and PR head/base, including closed PRs. Adopt one verified existing PR
+  without launching Pi. A remote task branch without verified PR evidence,
+  ambiguity, or a failed GitHub probe blocks execution. A fresh task otherwise
+  starts from origin; interrupted local work is preserved. Neither coordinator
+  nor reaper writes or force-pushes remote refs.
+- After a reboot, the prior boot ID cannot name a live Pi process. On the same
+  boot after an unclean exit the installation refuses other executions until
+  the interrupted task is reconciled. A recorded live PID is non-overridable;
+  if it is gone, use `--confirm-stopped` **only** after verifying Git, Pi and
+  all task descendants are stopped. A PID may have been reused; err on the side of
+  refusing. Graceful process-tree observation does not contain detached tools.
+- An interrupted pre-prompt launch may reopen an empty slot. After the prompt
+  fence the original assignment is never resent: at most one recovery turn
+  uses the exact session and existing worktree. Missing history, a torn or
+  terminal transcript, or an already attempted continuation requires local
+  reconciliation (`RECOVERY_REQUIRED`), not a new Pi execution. A remote
+  effect and a SQLite commit cannot be made atomic; the coordinator never
+  guesses that an unconfirmed action is safe to repeat.
+
 ## Remaining integration and release gates
 
-1. Add the v2 CLI, foreground coordinator and exclusive installation ownership.
-   Reconcile uncertain processes on restart before using the reaper or resetting
-   any worktree. Observed descendant shutdown is best effort, not containment.
-2. Bind authorized comment revisions and adopted issue bodies to durable claims,
+1. Bind authorized comment revisions and adopted issue bodies to durable claims,
    including immutable effective model/review/budget policy and revalidation.
-3. Connect intake and the runner, checkpoint exact session references before
-   continuation, and implement clarification and quota wake-up transactions.
-   Use verified provider evidence and persistent account backoff, not message text.
-4. Connect PR identity, report idempotency, optional review orchestration and
-   scheduled cleanup, including private session retention or deletion.
-5. Replace the old CLI and remove the v1 dispatcher and its obsolete tests/docs
+2. Connect intake to the coordinator and implement clarification and quota
+   wake-up transactions. Use verified provider evidence and persistent account
+   backoff, not message text.
+3. Connect publication, report idempotency, review orchestration and scheduled
+   cleanup, including private session retention or deletion.
+4. Replace the old CLI and remove the v1 dispatcher and its obsolete tests/docs
    only when v2's end-to-end synthetic and native runtime checks cover the switch.
 
 Until these gates pass, do not install v2 or point it at the old SQLite file.

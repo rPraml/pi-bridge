@@ -1,9 +1,9 @@
 # pi-bridge
 
-> **v2 development:** [PR #36](https://github.com/rPraml/pi-bridge/pull/36) is a
-> work in progress. See [v2 implementation status](docs/v2-mvp.md). The current
-> CLI and the operational instructions below still describe v1; do not start
-> the stopped dispatcher while evaluating v2.
+> **Coordinator development:** [PR #36](https://github.com/rPraml/pi-bridge/pull/36) is a
+> work in progress. See the [v2 foreground coordinator and recovery notes](docs/v2-mvp.md).
+> The operational instructions below are unchanged. Keep the existing dispatcher
+> stopped when evaluating the new foreground coordinator.
 
 **Turn approved GitHub task comments into verified drafts for human review.** pi-bridge is an experimental, self-hosted Java 25 command-line application for Linux. It coordinates [Pi](https://github.com/earendil-works/pi), the coding agent; it is not Pi itself, a GitHub Actions runner, a GitHub login service, or a public SaaS. Status: **0.0.6 development** · [Apache-2.0](LICENSE).
 

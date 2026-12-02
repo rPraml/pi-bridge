@@ -1,0 +1,347 @@
+package dev.praml.pibridge;
+
+import dev.praml.pibridge.TaskStore.Checkpoint;
+import dev.praml.pibridge.TaskStore.Execution;
+import dev.praml.pibridge.TaskStore.State;
+import java.io.IOException;
+import java.net.URLEncoder;
+import java.nio.channels.FileChannel;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.UUID;
+import org.jspecify.annotations.Nullable;
+import tools.jackson.databind.JsonNode;
+
+/**
+ * Foreground owner of one native task attempt. The caller supplies only trusted local assignments.
+ */
+final class TaskCoordinator implements AutoCloseable {
+    private static final java.util.Set<Path> OWNED = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final String LOCAL_ONLY = "Work locally only. Do not push, merge, or create a pull request.\n\n";
+    private static final String RECOVERY = """
+            Continue the existing task from this session and its existing checkout.
+            Inspect the current state before acting. Do not restart the original assignment from scratch
+            or repeat a completed operation. If the result of an earlier operation is unclear, stop.
+            """;
+
+    record Config(Path clonePath, String repository, long repositoryId, String defaultBranch, Path pi, Path agentDir,
+                  NativePiRunner.Profile profile) {
+        Config {
+            if (!repository.matches("[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+") || repositoryId <= 0) {
+                throw new IllegalArgumentException("Expected a GitHub repository and numeric ID");
+            }
+            repository = repository.toLowerCase(Locale.ROOT);
+        }
+
+        String binding() throws IOException {
+            var fields = List.of(clonePath.toRealPath().toString(), repository, Long.toString(repositoryId), defaultBranch, pi
+                    .toRealPath()
+                    .toString(), agentDir.toRealPath().toString(), profile.provider(), profile.model(), profile.thinking());
+            return PiRpc.JSON.writeValueAsString(fields);
+        }
+    }
+
+    @FunctionalInterface
+    interface PullRequests {
+        @Nullable Long find(Config config, String branch) throws IOException, InterruptedException;
+    }
+
+    private final Path root;
+    private final FileChannel lock;
+    private final TaskStore store;
+    private final WorktreeManager worktrees;
+    private final NativePiRunner runner;
+    private final Config config;
+    private final PullRequests remote;
+    private final String boot;
+
+    static TaskCoordinator open(Path root, Config config, PullRequests remote) throws IOException, SQLException {
+        var privateMode = PosixFilePermissions.fromString("rwx------");
+        boolean canonical = root.isAbsolute() && root.equals(root.toRealPath());
+        if (!canonical || !Files.isDirectory(root) || !Files.getPosixFilePermissions(root).equals(privateMode)) {
+            throw new IOException("Coordinator root must be a canonical private 0700 directory");
+        }
+        var fileMode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
+        var file = root.resolve("coordinator.lock");
+        var options = java.util.Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+        // POSIX may release all of a process's locks on this inode when *any* of its channels closes.
+        if (!OWNED.add(root)) {
+            throw new IOException("Another v2 coordinator owns this installation");
+        }
+        try {
+            var lock = FileChannel.open(file, options, fileMode);
+            try {
+                if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || lock.tryLock() == null) {
+                    throw new IOException("Another v2 coordinator owns this installation");
+                }
+                // Never replace/unlink the lock inode, even after shutdown or a failed startup.
+                return new TaskCoordinator(root, config, remote, lock);
+            } catch (IOException | SQLException | RuntimeException e) {
+                lock.close();
+                throw e;
+            }
+        } catch (IOException | SQLException | RuntimeException e) {
+            OWNED.remove(root);
+            if (e instanceof OverlappingFileLockException) {
+                throw new IOException("Another v2 coordinator owns this installation", e);
+            }
+            throw e;
+        }
+    }
+
+    private TaskCoordinator(Path root, Config config, PullRequests remote, FileChannel lock) throws IOException, SQLException {
+        this.root = root;
+        this.lock = lock;
+        this.config = config;
+        this.remote = remote;
+        boot = UUID.fromString(Files.readString(Path.of("/proc/sys/kernel/random/boot_id")).strip()).toString();
+        Path database = root.resolve("tasks.sqlite");
+        if (Files.exists(database, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(database, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Expected a regular v2 database file");
+        }
+        store = new TaskStore(database);
+        try {
+            store.bindInstallation(config.binding());
+            var mode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"));
+            Path sessions = Files.createDirectories(root.resolve("sessions"), mode);
+            worktrees = new WorktreeManager(config.clonePath(), root.resolve("worktrees"));
+            runner = new NativePiRunner(config.pi(), config.agentDir(), sessions, Duration.ofHours(1));
+        } catch (IOException | SQLException | RuntimeException e) {
+            store.close();
+            throw e;
+        }
+    }
+
+    TaskStore.Task run(int issue,
+            @Nullable String submission,
+            boolean confirmedStopped) throws IOException, SQLException, InterruptedException, RpcFailure {
+        checkShutdown();
+        worktrees.verifyOrigin(config.repository());
+        Execution execution;
+        if (submission != null) {
+            if (submission.isBlank() || submission.length() > PiBridge.PROMPT_LIMIT) {
+                throw new IllegalArgumentException("Expected a bounded nonempty submission");
+            }
+            execution = store.enqueue(config.repository(), issue, worktrees.branch(issue), worktrees.path(issue), submission);
+        } else {
+            var task = store.find(config.repository(), issue).orElseThrow(() -> new IOException("No submitted task for this issue"));
+            execution = store.execution(task.id());
+        }
+        var task = execution.task();
+        State state = task.state();
+        verifyTask(task, issue);
+        if (state == State.CLOSED || state == State.CLEANUP_PENDING || (state == State.DONE && task.prNumber() != null)) {
+            return task; // Cleanup/review are not coordinator responsibilities.
+        }
+        if (List.of(State.WAITING_BUDGET, State.WAITING_QUOTA, State.WAITING_INPUT, State.REVIEWING).contains(state)) {
+            throw new IOException("Task state belongs to another workflow");
+        }
+        if (state == State.PREPARING || state == State.STARTING || state == State.RUNNING) {
+            confirmQuiescence(execution, confirmedStopped);
+        }
+        Long pr = remote.find(config, task.branch());
+        if (pr != null) {
+            return advance(execution, State.DONE, execution.base(), null, 0, execution.continuations(), task.sessionPath(), pr).task();
+        }
+        if (state == State.DONE || state == State.FAILED || state == State.RECOVERY_REQUIRED) {
+            return task;
+        }
+        if (store.hasOtherUnsettled(task.id())) {
+            throw new IOException("Reconcile the other interrupted task before launching Pi");
+        }
+        if (worktrees.remoteBranchExists(issue)) {
+            throw new IOException("Remote task branch exists without a verified PR; inspect before continuing");
+        }
+        switch (state) {
+            case PENDING -> {
+                var base = worktrees.plan(issue, config.defaultBranch());
+                execution = advance(execution, State.PREPARING, base, boot, 0, 0, null, null);
+                worktrees.prepare(issue, base);
+            }
+            case PREPARING -> {
+                String base = requiredBase(execution);
+                execution = advance(execution, State.PREPARING, base, boot, 0, 0, null, null);
+                worktrees.prepare(issue, base);
+            }
+            case STARTING, RUNNING, INTERRUPTED -> worktrees.verifyRecoveryBase(issue, requiredBase(execution));
+            default -> throw new IOException("Task state belongs to another workflow");
+        }
+        if (state == State.PENDING || state == State.PREPARING) {
+            // Preparation may take minutes. Re-read remote evidence before the first prompt.
+            Long discovered = remote.find(config, task.branch());
+            if (discovered != null) {
+                return advance(execution, State.DONE, execution.base(), null, 0, 0, null, discovered).task();
+            }
+            if (worktrees.remoteBranchExists(issue)) {
+                throw new IOException("Remote task branch appeared during preparation; inspect before continuing");
+            }
+        }
+        Path resume = task.sessionPath() == null ? null : Path.of(task.sessionPath());
+        if (resume != null && !continuable(execution, resume, issue)) {
+            var evidence = new Checkpoint(execution.base(), null, 0, execution.continuations(), task.sessionPath(), null);
+            var blocked = store.advance(execution, State.RECOVERY_REQUIRED, evidence);
+            return blocked.task();
+        }
+        if (state == State.RUNNING && resume == null) {
+            throw new IOException("Missing durable Pi prompt fence");
+        }
+        return execute(issue, execution, resume, state == State.STARTING || state == State.INTERRUPTED);
+    }
+
+    private boolean continuable(Execution execution, Path session, int issue) throws IOException {
+        if (execution.continuations() != 0 || !Files.exists(session, LinkOption.NOFOLLOW_LINKS)) {
+            return false;
+        }
+        return runner.canContinue(worktrees.path(issue), execution.task().id(), session);
+    }
+
+    private TaskStore.Task execute(int issue,
+            Execution execution,
+            @Nullable Path resume,
+            boolean reuseEmptySlot) throws SQLException, IOException, InterruptedException, RpcFailure {
+        checkShutdown();
+        var task = execution.task();
+        String base = requiredBase(execution);
+        int count = execution.continuations();
+        var starting = advance(execution, State.STARTING, base, boot, 0, count, task.sessionPath(), null);
+        try {
+            String prompt = LOCAL_ONLY + (resume == null ? execution.prompt() : RECOVERY);
+            int nextCount = count + (resume == null ? 0 : 1);
+            NativePiRunner.PromptFence fence = (session, pid) -> {
+                try {
+                    advance(starting, State.RUNNING, base, boot, pid, nextCount, session.toString(), null);
+                } catch (SQLException e) {
+                    throw new IOException("Could not durably fence the Pi prompt", e);
+                }
+            };
+            Path checkout = worktrees.path(issue);
+            var mode = NativePiRunner.Mode.CODING;
+            var result = runner.run(checkout, task.id(), resume, config.profile(), mode, prompt, reuseEmptySlot, fence);
+            // NativePiRunner returns only after RPC shutdown and observed process cleanup.
+            var current = store.execution(task.id());
+            State next = result.outcome() == NativePiRunner.Outcome.COMPLETED ? State.DONE : State.FAILED;
+            return advance(current, next, base, null, 0, current.continuations(), current.task().sessionPath(), null).task();
+        } catch (RpcFailure e) {
+            if (e.kind == RpcFailure.Kind.CANCELLED && e.getSuppressed().length == 0) {
+                // The normal shutdown hook interrupted the caller; PiRpc closed without an uncertain cleanup.
+                boolean interrupted = Thread.interrupted();
+                try {
+                    var current = store.execution(task.id());
+                    advance(current, State.INTERRUPTED, base, null, 0, current.continuations(), current.task().sessionPath(), null);
+                } finally {
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+            throw e;
+        }
+    }
+
+    private void confirmQuiescence(Execution execution, boolean confirmedStopped) throws IOException {
+        if (execution.boot() == null) {
+            throw new IOException("Interrupted launch lacks a boot identity");
+        }
+        if (boot.equals(execution.boot())) {
+            if (execution.pid() > 0 && ProcessHandle.of(execution.pid()).map(ProcessHandle::isAlive).orElse(false)) {
+                throw new IOException("Previous Pi PID may still be alive; refusing to continue");
+            }
+            if (!confirmedStopped) {
+                throw new IOException("Same-boot crash: verify Git, Pi and all task descendants have stopped before confirming recovery");
+            }
+        }
+    }
+
+    private void verifyTask(TaskStore.Task task, int issue) throws IOException {
+        if (!task.branch().equals(worktrees.branch(issue)) || !task.worktree().equals(worktrees.path(issue).toString())) {
+            throw new IOException("Persisted task checkout does not match this installation");
+        }
+    }
+
+    private static String requiredBase(Execution execution) throws IOException {
+        String base = execution.base();
+        if (base == null) {
+            throw new IOException("Task has no persisted worktree preparation intent");
+        }
+        return base;
+    }
+
+    private static void checkShutdown() throws InterruptedException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("Coordinator stopping");
+        }
+    }
+
+    private Execution advance(Execution current,
+            State next,
+            @Nullable String base,
+            @Nullable String bootId,
+            long pid,
+            int continuations,
+            @Nullable String session,
+            @Nullable Long pr) throws SQLException {
+        return store.advance(current, next, new Checkpoint(base, bootId, pid, continuations, session, pr));
+    }
+
+    static @Nullable Long findPullRequest(GithubApi api, Config config, String branch) throws IOException, InterruptedException {
+        String repo = "/repos/" + config.repository();
+        var repository = api.get(repo);
+        if (!matchesId(repository, config.repositoryId()) || !config
+                .repository()
+                .equalsIgnoreCase(repository.path("full_name").stringValue("")) || !config
+                .defaultBranch()
+                .equals(repository.path("default_branch").stringValue(null))) {
+            throw new IOException("Configured GitHub repository identity or default branch changed");
+        }
+        String owner = config.repository().substring(0, config.repository().indexOf('/'));
+        String scope = URLEncoder.encode(owner + ":" + branch, StandardCharsets.UTF_8);
+        var prs = api.pages(repo + "/pulls?state=all&per_page=100&head=" + scope, "/repositories/" + config.repositoryId() + "/pulls");
+        Long found = null;
+        for (var pr : prs) {
+            var head = pr.path("head");
+            var base = pr.path("base");
+            var number = pr.path("number");
+            long id = config.repositoryId();
+            boolean sameRepository = matchesId(head.path("repo"), id) && matchesId(base.path("repo"), id);
+            boolean sameRefs = branch.equals(head.path("ref").stringValue(null)) && config
+                    .defaultBranch()
+                    .equals(base.path("ref").stringValue(null));
+            boolean validNumber = number.isIntegralNumber() && number.canConvertToLong() && number.longValue() > 0;
+            boolean knownState = List.of("open", "closed").contains(pr.path("state").stringValue(""));
+            if (!sameRepository || !sameRefs || !validNumber || !knownState) {
+                throw new IOException("Ambiguous GitHub pull request identity");
+            }
+            if (found != null && !Objects.equals(found, number.longValue())) {
+                throw new IOException("More than one pull request uses the task branch");
+            }
+            found = number.longValue();
+        }
+        return found;
+    }
+
+    private static boolean matchesId(JsonNode node, long id) {
+        var value = node.path("id");
+        return value.isIntegralNumber() && value.canConvertToLong() && value.longValue() == id;
+    }
+
+    @Override
+    public void close() throws IOException, SQLException {
+        if (lock.isOpen()) {
+            try (lock) {
+                store.close();
+            } finally {
+                OWNED.remove(root);
+            }
+        }
+    }
+}

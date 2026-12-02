@@ -1,4 +1,4 @@
-package dev.praml.pibridge.v2;
+package dev.praml.pibridge;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;

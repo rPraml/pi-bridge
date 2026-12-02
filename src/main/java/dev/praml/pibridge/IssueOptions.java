@@ -1,4 +1,4 @@
-package dev.praml.pibridge.v2;
+package dev.praml.pibridge;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -6,13 +6,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Parses operator-approved issue text. Only standalone top-level key/value lines
  * outside fenced Markdown code blocks are configuration; the rest is the prompt.
  * Callers must authenticate/authorize a comment BEFORE parsing it.
  */
-public record IssueOptions(String model, String thinking, Boolean review, BigDecimal budgetUsd, String prompt) {
+public record IssueOptions(@Nullable String model, @Nullable String thinking, @Nullable Boolean review, @Nullable BigDecimal budgetUsd,
+                           String prompt) {
     private static final String DIRECTIVE_REGEX = "^(model|thinking|review|budget):[ \\t]*(.*?)[ \\t]*$";
     private static final Pattern DIRECTIVE = Pattern.compile(DIRECTIVE_REGEX, Pattern.CASE_INSENSITIVE);
     private static final Pattern MODEL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._/-]{0,127}");

@@ -50,6 +50,11 @@ final class NativePiRunner {
     record Result(Outcome outcome, @Nullable Path session, List<String> text, @Nullable ObjectNode usage) {
     }
 
+    @FunctionalInterface
+    interface PromptFence {
+        void persist(Path session, long pid) throws IOException;
+    }
+
     private final Path pi;
     private final Path agentDir;
     private final Path sessions;
@@ -82,6 +87,18 @@ final class NativePiRunner {
             Profile profile,
             Mode mode,
             String prompt) throws IOException, RpcFailure {
+        return run(worktree, sessionId, resume, profile, mode, prompt, false, (file, pid) -> {
+        });
+    }
+
+    Result run(Path worktree,
+            UUID sessionId,
+            @Nullable Path resume,
+            Profile profile,
+            Mode mode,
+            String prompt,
+            boolean reuseEmptySlot,
+            PromptFence fence) throws IOException, RpcFailure {
         if (Thread.currentThread().isInterrupted()) {
             throw new RpcFailure(CANCELLED);
         }
@@ -92,7 +109,16 @@ final class NativePiRunner {
         String prefix = mode == Mode.CODING ? "coding-" : "review-";
         Path slot = sessions.resolve(prefix + sessionId);
         if (resume == null) {
-            Files.createDirectory(slot, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+            if (reuseEmptySlot && Files.exists(slot, LinkOption.NOFOLLOW_LINKS)) {
+                canonicalDirectory(slot);
+                try (var entries = Files.newDirectoryStream(slot)) {
+                    if (entries.iterator().hasNext()) {
+                        throw new IOException("Uncheckpointed Pi session slot is not empty");
+                    }
+                }
+            } else {
+                Files.createDirectory(slot, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+            }
         } else {
             canonicalDirectory(slot);
             validateSession(resume, slot, sessionId, work);
@@ -112,6 +138,10 @@ final class NativePiRunner {
                 throw new IOException("Fresh Pi session path already exists");
             }
             rpc.await(rpc.request(PiRpc.Command.DISABLE_RETRY, null));
+            fence.persist(file, rpc.pid());
+            if (Thread.currentThread().isInterrupted()) {
+                throw new RpcFailure(CANCELLED);
+            }
             // Fixed prefix prevents the first line from being interpreted as a Pi slash command.
             var accepted = rpc.await(rpc.request(PiRpc.Command.PROMPT, "Task instructions:\n\n" + prompt));
             if (!"started".equals(accepted.path("disposition").stringValue(null))) {
@@ -140,6 +170,45 @@ final class NativePiRunner {
             }
             return new Result(outcome, persisted, List.copyOf(text), usage);
         }
+    }
+
+    boolean canContinue(Path work, UUID id, Path file) throws IOException {
+        validateSession(file, sessions.resolve("coding-" + id), id, work);
+        long size = Files.size(file);
+        if (size > 32L * 1024 * 1024) {
+            throw new IOException("Session exceeds automatic recovery limit");
+        }
+        try (var channel = java.nio.channels.FileChannel.open(file, LinkOption.NOFOLLOW_LINKS)) {
+            var tail = java.nio.ByteBuffer.allocate(1);
+            if (size == 0 || channel.read(tail, size - 1) != 1 || tail.get(0) != '\n') {
+                return false;
+            }
+        }
+        boolean user = false;
+        String last = "";
+        try (var input = Files.newBufferedReader(file)) {
+            input.readLine(); // Already validated the header and checkout.
+            for (String line; (line = input.readLine()) != null; ) {
+                var node = JSON.readTree(line);
+                if (node == null || !node.isObject() || !node.path("type").isString()) {
+                    return false;
+                }
+                if (!"message".equals(node.path("type").stringValue())) {
+                    continue;
+                }
+                var message = node.path("message");
+                String role = message.path("role").stringValue("");
+                if ("user".equals(role)) {
+                    user = true;
+                }
+                if (!"system".equals(role)) {
+                    last = "assistant".equals(role) ? message.path("stopReason").stringValue("") : role;
+                }
+            }
+        } catch (tools.jackson.core.JacksonException e) {
+            return false; // No repair or replay of torn or unrecognized history.
+        }
+        return user && List.of("user", "toolResult", "toolUse", "aborted").contains(last);
     }
 
     private static Path checkState(JsonNode state, Path slot, UUID id, @Nullable Path expected, Profile profile) throws RpcFailure {
