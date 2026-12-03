@@ -249,7 +249,8 @@ final class TaskCoordinator implements AutoCloseable {
             issueRun.authorization().verify();
         }
         var profile = event == null ? config.profile() : event.options().profile();
-        String prompt = resume == null ? execution.prompt() : RECOVERY;
+        String assignment = event == null ? execution.prompt() : event.prompt();
+        String prompt = resume == null ? assignment : RECOVERY;
         if (newFollowUp && event != null) {
             prompt = event.prompt();
         }

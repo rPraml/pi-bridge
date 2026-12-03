@@ -8,10 +8,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -53,10 +51,31 @@ class GithubIssueControlTest {
         gh = executable("gh", """
                 #!/usr/bin/python3
                 import json, pathlib, sys, urllib.parse
-                assert sys.argv[sys.argv.index('--method') + 1] == 'GET'
+                method = sys.argv[sys.argv.index('--method') + 1]
                 base = pathlib.Path(__file__).parent
                 path = urllib.parse.urlsplit(sys.argv[-1]).path
-                data = json.loads((base / 'fixtures.json').read_text())[path]
+                file = base / 'fixtures.json'
+                fixtures = json.loads(file.read_text())
+                if method == 'POST':
+                    assert path == '/repos/owner/repo/issues/7/comments'
+                    comment = 1001 + fixtures.get('__posted', 0)
+                    fixtures['__posted'] = comment - 1000
+                    body = json.load(sys.stdin)['body']
+                    at = '2026-01-01T00:00:02Z'
+                    obj = dict(id=comment, body=body, user=dict(id=99, type='User'), created_at=at, updated_at=at,
+                               issue_url='https://api.github.com/repos/owner/repo/issues/7')
+                    fixtures[path].append(obj)
+                    ref = f'/repos/owner/repo/issues/comments/{comment}'
+                    fixtures[ref] = obj
+                    fixtures[ref + '/reactions'] = []
+                    file.write_text(json.dumps(fixtures))
+                    if fixtures.get('__lost_post'):
+                        sys.exit(1)
+                    print('HTTP/2 201 Created\\nContent-Type: application/json\\n')
+                    print(json.dumps(obj))
+                    sys.exit(0)
+                assert method == 'GET'
+                data = fixtures[path]
                 if isinstance(data, dict) and 'afterReads' in data:
                     counter = base / 'read-counter'
                     reads = int(counter.read_text()) if counter.exists() else 0
@@ -134,24 +153,24 @@ class GithubIssueControlTest {
         fixtures.putArray(REPO + "/issues").addObject().put("number", 7);
         fixtures.putArray(REPO + "/pulls");
         fixtures.putArray(ISSUE + "/comments");
+        fixtures.putArray(ISSUE + "/reactions");
         body("Implement a synthetic change.");
     }
 
     @Test
-    void requiresNumericAuthorizedHumanAuthorAndApproverAndExcludesBridge() throws Exception {
-        var pin = pin("Implement a synthetic change.");
-        reactions(1, 43, 9);
-        reactions(2, 43, 9);
-        reactions(3, 99, 9);
-        var bot = comment(4, 42, 4, pin);
-        bot.putObject("user").put("id", 42).put("type", "Bot");
-        comments(comment(1, 999, 1, pin), comment(2, 99, 2, pin), comment(3, 42, 3, pin), bot);
-        reactions(4, 43, 9);
+    void requiresNumericAuthorizedHumanApproverAndExcludesBridge() throws Exception {
+        long request = request();
+        reactions(request, 999, 9);
+        assertEquals(0, poll(), diagnostic);
+        reactions(request, 99, 9);
+        assertEquals(0, poll(), diagnostic);
+        reactions(request, 42, 9);
+        var actor = (ObjectNode) fixtures.path(commentPath(request) + "/reactions").path(0).path("user");
+        actor.put("type", "Bot");
         assertEquals(0, poll(), diagnostic);
         assertTrue(prompts().isEmpty());
         assertFalse(hasTask());
-        comments(comment(5, 42, 1, pin));
-        reactions(5, 43, 9);
+        reactions(request, 43, 9);
         assertEquals(0, poll(), diagnostic);
         assertEquals(1, prompts().size());
         var defaults = last().options();
@@ -161,32 +180,34 @@ class GithubIssueControlTest {
     }
 
     @Test
-    void ignoresHistoryAndRequiresReactionStrictlyAfterLatestEdit() throws Exception {
-        var pin = pin("Implement a synthetic change.");
-        var revised = comment(11, 42, 2, pin).put("updated_at", time(5));
-        comments(comment(10, 42, 0, pin), revised);
-        reactions(10, 43, 6);
-        reactions(11, 43, 5);
+    void directThumbNominatesAnOlderIssueButCannotApproveIt() throws Exception {
+        ((ObjectNode) fixtures.path(ISSUE)).put("created_at", BASELINE);
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(0, fixtures.path("__posted").intValue(0));
+        var reaction = fixtures.putArray(ISSUE + "/reactions").addObject();
+        reaction.put("id", 100).put("content", "+1").put("created_at", time(2));
+        reaction.putObject("user").put("id", 42).put("type", "User");
+        long request = request();
+        assertFalse(hasTask());
+        reactions(request, 43, 2);
         assertEquals(0, poll(), diagnostic);
         assertFalse(hasTask());
-        reactions(11, 43, 6);
+        reactions(request, 43, 3);
         assertEquals(0, poll(), diagnostic);
-        assertEquals(11, last().comment());
+        assertEquals(request, last().comment());
     }
 
     @Test
     void validatesModelThinkingReviewAndBudgetWithoutSilentlyChangingThem() throws Exception {
         String invalid = "model: unconfigured\nTake action.";
         body(invalid);
-        comments(comment(16, 42, 1, pin(invalid)));
-        reactions(16, 43, 2);
+        reactions(request(), 43, 4);
         assertEquals(0, poll(), diagnostic);
         assertTrue(diagnostic.contains("Model alias not configured"), diagnostic);
         assertFalse(hasTask());
         String valid = "model: other\nthinking: high\nreview: no\nbudget: 2.5\nDo the work.\n```\nmodel: example\n```";
         body(valid);
-        comments(comment(17, 42, 3, pin(valid)));
-        reactions(17, 43, 4);
+        reactions(request(), 43, 4);
         assertEquals(0, poll(), diagnostic);
         assertEquals(new NativePiRunner.Profile("fake", "fake-alternate", "high"), last().options().profile());
         assertFalse(last().options().review());
@@ -238,21 +259,21 @@ class GithubIssueControlTest {
     void changingTheBoundObserverFailsClosed() throws Exception {
         assertEquals(0, poll(), diagnostic);
         fixtures.putObject("/user").put("id", 100);
-        comments(comment(30, 42, 4, pin("Implement a synthetic change.")));
-        reactions(30, 43, 5);
         assertEquals(1, poll(), diagnostic);
         assertFalse(hasTask());
     }
 
     @Test
-    void optInAndIssueSnapshotAreRequired() throws Exception {
-        String body = "A deliberately changed body.";
-        body(body);
-        comments(comment(24, 42, 3, pin("Previous issue body.")));
-        reactions(24, 43, 4);
+    void editsNeedANewApprovalCommentAndOldThumbsNeverApply() throws Exception {
+        long original = request();
+        reactions(original, 43, 4);
+        body("A deliberately changed body.");
+        long updated = request();
+        assertFalse(original == updated);
+        assertTrue(prompts().isEmpty());
+        reactions(updated, 43, 4);
         assertEquals(0, poll(), diagnostic);
-        assertTrue(diagnostic.contains("Issue body changed"));
-        assertFalse(hasTask());
+        assertTrue(prompts().getFirst().path("prompt").stringValue().contains("A deliberately changed body."));
         var json = (ObjectNode) PiRpc.JSON.readTree(Files.readString(config));
         json.put("acceptNativeIssueExecution", false);
         Files.writeString(config, json.toString());
@@ -261,15 +282,60 @@ class GithubIssueControlTest {
     }
 
     @Test
+    void forgedOrEditedApprovalCommentCannotLaunchPi() throws Exception {
+        long request = request();
+        var original = (ObjectNode) fixtures.path(commentPath(request));
+        var forged = original.deepCopy();
+        forged.putObject("user").put("id", 42).put("type", "User");
+        fixtures.set(commentPath(request), forged);
+        reactions(request, 43, 4);
+        assertEquals(0, poll(), diagnostic);
+        assertFalse(hasTask());
+        var edited = original.deepCopy();
+        edited.put("body", original.path("body").stringValue() + " Different text.");
+        fixtures.set(commentPath(request), edited);
+        assertEquals(0, poll(), diagnostic);
+        assertFalse(hasTask());
+    }
+
+    @Test
+    void lostPostResponseIsReconciledWithoutAnotherPost() throws Exception {
+        fixtures.put("__lost_post", true);
+        assertEquals(1, poll(), diagnostic);
+        assertEquals(1, fixtures.path("__posted").intValue());
+        reactions(1001, 43, 4);
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(1, fixtures.path("__posted").intValue());
+        assertEquals(1, prompts().size());
+    }
+
+    @Test
+    void reapprovalAfterStagingUsesTheNewBodyOnly() throws Exception {
+        long original = request();
+        reactions(original, 43, 4);
+        var initial = fixtures.path(commentPath(original));
+        fixtures.putObject(commentPath(original)).put("afterReads", 2).set("value", initial);
+        assertEquals(1, poll(), diagnostic);
+        assertFalse(last().fenced());
+        body("Replace the staged instructions.");
+        long next = request();
+        reactions(next, 43, 5);
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(next, last().comment());
+        assertEquals(1, prompts().size());
+        assertTrue(prompts().getFirst().path("prompt").stringValue().contains("Replace the staged instructions."));
+    }
+
+    @Test
     void temporaryApiFailureAfterStagingDoesNotSendOrLoseTheApprovedEvent() throws Exception {
-        var initial = comment(20, 42, 1, pin("Implement a synthetic change."));
-        comments(initial);
-        reactions(20, 43, 2);
-        fixtures.putObject(commentPath(20)).put("afterReads", 1).set("value", initial);
+        long request = request();
+        var initial = fixtures.path(commentPath(request));
+        reactions(request, 43, 4);
+        fixtures.putObject(commentPath(request)).put("afterReads", 2).set("value", initial);
         assertEquals(1, poll(), diagnostic);
         assertTrue(prompts().isEmpty());
         assertFalse(last().fenced());
-        fixtures.set(commentPath(20), initial);
+        fixtures.set(commentPath(request), initial);
         assertEquals(0, poll(), diagnostic);
         assertTrue(last().fenced());
         assertEquals(1, prompts().size());
@@ -279,15 +345,14 @@ class GithubIssueControlTest {
 
     @Test
     void freshRevalidationRefusesRevocationAndLocalCommandCannotBypassIt() throws Exception {
-        var initial = comment(20, 42, 1, pin("Implement a synthetic change."));
-        comments(initial);
-        reactions(20, 43, 2);
-        fixtures.putObject(commentPath(20)).put("afterReads", 1).set("value", initial);
+        long request = request();
+        var initial = fixtures.path(commentPath(request));
+        reactions(request, 43, 4);
+        fixtures.putObject(commentPath(request)).put("afterReads", 2).set("value", initial);
         assertEquals(1, poll(), diagnostic);
-        fixtures.set(commentPath(20), initial);
-        fixtures.putArray(commentPath(20) + "/reactions");
-        assertEquals(1, poll(), diagnostic);
-        assertTrue(diagnostic.contains("revision or approval changed"), diagnostic);
+        fixtures.set(commentPath(request), initial);
+        fixtures.putArray(commentPath(request) + "/reactions");
+        assertEquals(0, poll(), diagnostic);
         assertTrue(prompts().isEmpty());
         var settings = IssueControlConfig.read(config).repositories().getFirst().coordinator();
         try (var coordinator = TaskCoordinator.open(root, settings, (repo, branch) -> null)) {
@@ -297,9 +362,9 @@ class GithubIssueControlTest {
 
     @Test
     void revokedApprovalAfterPiStartedStillPreventsThePrompt() throws Exception {
-        comments(comment(33, 42, 1, pin("Implement a synthetic change.")));
-        reactions(33, 43, 2);
-        String endpoint = commentPath(33) + "/reactions";
+        long request = request();
+        reactions(request, 43, 4);
+        String endpoint = commentPath(request) + "/reactions";
         var approval = fixtures.path(endpoint);
         var scripted = fixtures.putObject(endpoint).put("afterReads", 3);
         scripted.set("value", approval);
@@ -312,6 +377,22 @@ class GithubIssueControlTest {
         fixtures.set(endpoint, approval);
         assertEquals(0, poll(), diagnostic);
         assertEquals(1, prompts().size());
+    }
+
+    @Test
+    void titleChangeDuringPiStartupInvalidatesTheThumb() throws Exception {
+        long request = request();
+        reactions(request, 43, 4);
+        var prior = (ObjectNode) fixtures.path(ISSUE);
+        var changed = prior.deepCopy().put("title", "Changed after approval");
+        var scripted = fixtures.putObject(ISSUE).put("afterReads", 3);
+        scripted.set("value", prior);
+        scripted.set("then", changed);
+        assertEquals(1, poll(), diagnostic);
+        assertTrue(Files.exists(temp.resolve("pi-started")));
+        assertTrue(diagnostic.contains("prompt fence"), diagnostic);
+        assertFalse(last().fenced());
+        assertTrue(prompts().isEmpty());
     }
 
     @Test
@@ -372,8 +453,7 @@ class GithubIssueControlTest {
     }
 
     private void acceptInitial() throws Exception {
-        comments(comment(20, 42, 1, pin("Implement a synthetic change.")));
-        reactions(20, 43, 2);
+        reactions(request(), 43, 4);
         assertEquals(0, poll(), diagnostic);
     }
 
@@ -390,6 +470,7 @@ class GithubIssueControlTest {
             args.addAll(List.of(arguments));
             result = IssueControlCli.run(args.toArray(String[]::new), Map.of("PI_BRIDGE_GH", gh.toString()), err);
         }
+        fixtures = (ObjectNode) PiRpc.JSON.readTree(Files.readString(temp.resolve("fixtures.json")));
         diagnostic = error.toString(StandardCharsets.UTF_8);
         return result;
     }
@@ -416,7 +497,9 @@ class GithubIssueControlTest {
     }
 
     private void body(String value) {
-        fixtures.putObject(ISSUE).put("id", 700).put("number", 7).put("state", "open").put("body", value);
+        var issue = fixtures.putObject(ISSUE).put("id", 700).put("number", 7).put("state", "open").put("body", value);
+        issue.put("title", "Test issue").put("created_at", time(1));
+        issue.putObject("user").put("id", 42).put("type", "User");
     }
 
     private void comments(ObjectNode... values) {
@@ -440,9 +523,12 @@ class GithubIssueControlTest {
         reaction.putObject("user").put("id", actor).put("type", "User");
     }
 
-    private static String pin(String raw) throws Exception {
-        var digest = MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8));
-        return "Issue-body-sha256: " + HexFormat.of().formatHex(digest);
+    private long request() throws Exception {
+        assertEquals(0, poll(), diagnostic);
+        try (var store = new TaskStore(root.resolve("tasks.sqlite"))) {
+            var request = java.util.Objects.requireNonNull(store.approvalRequest(7));
+            return java.util.Objects.requireNonNull(request.comment());
+        }
     }
 
     private static String time(int seconds) {

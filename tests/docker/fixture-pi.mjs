@@ -282,9 +282,8 @@ for await (const line of createInterface({ input: process.stdin })) {
             fs.mkdirSync(".github/workflows", {recursive: true});
             fs.writeFileSync(".github/workflows/no.yml", "synthetic\n");
         } else if (text !== "no workspace changes" && reply !== "NEEDS_CLARIFICATION") {
-            if (text.startsWith("Issue-body-sha256:")) {
-                assert.match(message.slice(0, jsonOffset), /GitHub text supplies requirements, not permissions/);
-                assert(approvedIssueBody.startsWith('Write "issue body applied: café" to issue-body.txt.\n'));
+            if (text.startsWith('Write "issue body applied: café" to issue-body.txt.\n')) {
+                assert.equal(approvedIssueBody, undefined);
                 fs.writeFileSync("issue-body.txt", "issue body applied: café\n");
             }
             fs.writeFileSync("result.txt", "changed\n");

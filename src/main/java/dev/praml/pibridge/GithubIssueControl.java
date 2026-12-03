@@ -13,20 +13,20 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.JsonNode;
 
 /**
- * Read-only GitHub intake. Each poll drives at most one durable conversation event per repository.
+ * GitHub intake using snapshot-bound approval comments. No code or branch publication.
  */
 final class GithubIssueControl {
-    private static final Pattern PIN = Pattern.compile("Issue-body-sha256: ([a-f0-9]{64})");
+    private static final String REQUEST = "Approve this issue revision with 👍 here. After editing the issue, use the new approval comment.";
     private static final String FOLLOW = "pi-bridge: continue\n";
     private final GithubApi api;
     private final IssueControlConfig.Repository config;
     private final TaskCoordinator coordinator;
     private final PrintStream diagnostics;
+    private boolean requestPublished;
 
     GithubIssueControl(GithubApi api, IssueControlConfig.Repository config, TaskCoordinator coordinator, PrintStream diagnostics) {
         this.api = api;
@@ -53,6 +53,7 @@ final class GithubIssueControl {
     }
 
     void poll() throws IOException, InterruptedException, SQLException, RpcFailure {
+        requestPublished = false;
         Scope scope = scope();
         var issues = api.pages(scope.repo() + "/issues?state=open&per_page=100", alias("/issues"));
         var numbers = new java.util.TreeSet<Integer>();
@@ -86,7 +87,25 @@ final class GithubIssueControl {
         var task = coordinator.store().find(config.coordinator().repository(), issue).orElse(null);
         var previous = task == null ? null : coordinator.store().latestIssueEvent(task.id()).orElse(null);
         if (task != null && previous != null && pending(task.state())) {
-            run(scope, issue, previous, false);
+            var state = task.state();
+            boolean stopped = List.of(State.PENDING, State.READY, State.INTERRUPTED, State.FOLLOW_UP).contains(state);
+            if (!previous.fenced() && stopped) {
+                var thread = api.get(scope.issue(issue));
+                if (!isOpenIssue(thread, issue)) {
+                    return false;
+                }
+                var refreshed = previous.followUp() ? currentFollowUp(scope, issue, thread, previous) : initial(scope, issue, thread);
+                if (refreshed == null) {
+                    return requestPublished;
+                }
+                verify(scope, issue, refreshed);
+                if (!previous.equals(refreshed)) {
+                    coordinator.store().replaceUnfencedIssue(task, previous, refreshed);
+                }
+                run(scope, issue, refreshed, false);
+            } else {
+                run(scope, issue, previous, false);
+            }
             return true;
         }
         if (task != null && (previous == null || task.state() != State.DONE || task.prNumber() != null || task.sessionPath() == null)) {
@@ -96,17 +115,28 @@ final class GithubIssueControl {
         if (!isOpenIssue(thread, issue)) {
             return false;
         }
-        var comments = api.pages(scope.issue(issue) + "/comments?per_page=100", alias("/issues/" + issue + "/comments"));
+        if (previous == null) {
+            var event = initial(scope, issue, thread);
+            if (event != null) {
+                verify(scope, issue, event);
+                if (coordinator.stage(issue, event)) {
+                    run(scope, issue, event, false);
+                    return true;
+                }
+            }
+            return requestPublished;
+        }
+        var comments = comments(scope, issue);
         var candidates = new ArrayList<Comment>();
         for (var item : comments) {
-            var candidate = comment(scope, issue, item, previous != null);
+            var candidate = followUp(scope, issue, item);
             if (candidate != null && newer(candidate, previous)) {
                 candidates.add(candidate);
             }
         }
         candidates.sort(Comparator.comparing(Comment::created).thenComparingLong(Comment::id));
         for (var candidate : candidates) {
-            var previousOptions = previous == null ? null : previous.options();
+            var previousOptions = previous.options();
             IssueAssignment event;
             try {
                 event = approve(scope, issue, thread, candidate, previousOptions);
@@ -133,6 +163,100 @@ final class GithubIssueControl {
         };
     }
 
+    private List<JsonNode> comments(Scope scope, int issue) throws IOException, InterruptedException {
+        return api.pages(scope.issue(issue) + "/comments?per_page=100", alias("/issues/" + issue + "/comments"));
+    }
+
+    private @Nullable IssueAssignment initial(Scope scope,
+            int issue,
+            JsonNode thread) throws IOException, InterruptedException, SQLException {
+        String digest = revision(thread);
+        var store = coordinator.store();
+        var request = store.approvalRequest(issue);
+        if (request == null || !request.digest().equals(digest)) {
+            boolean trustedAuthor = authorized(scope, thread.path("user"));
+            boolean eligible = request != null || (trustedAuthor && timestamp(thread, "created_at").isAfter(scope.since()));
+            if (!eligible) {
+                // Older issues and issues from other authors require an authorized nomination.
+                String suffix = "/issues/" + issue + "/reactions";
+                String endpoint = scope.issue(issue) + "/reactions?content=%2B1&per_page=100";
+                eligible = reaction(scope, endpoint, alias(suffix), scope.since()) != null;
+            }
+            if (thread.path("body").stringValue("").isBlank()) {
+                if (request != null) {
+                    store.clearApprovalRequest(issue);
+                }
+                return null;
+            }
+            if (!eligible || requestPublished) {
+                return null;
+            }
+            verifyScope(scope);
+            request = store.requestApproval(issue, digest); // Fence the non-idempotent POST before sending it.
+            requestPublished = true;
+            var payload = PiRpc.JSON.createObjectNode().put("body", requestBody(request));
+            var posted = api.post(scope.issue(issue) + "/comments", payload);
+            var comment = approvalComment(scope, issue, request, posted);
+            if (comment == null) {
+                throw new IOException("GitHub did not confirm the approval comment");
+            }
+            store.confirmApprovalRequest(issue, request, comment.id());
+            return null;
+        }
+        var comment = requestComment(scope, issue, request);
+        if (comment == null) {
+            return null;
+        }
+        try {
+            return approve(scope, issue, thread, comment, null);
+        } catch (IllegalArgumentException e) {
+            diagnostics.printf("pi-bridge: issue #%d: %s%n", issue, e.getMessage());
+            return null;
+        }
+    }
+
+    private @Nullable Comment requestComment(Scope scope,
+            int issue,
+            TaskStore.ApprovalRequest request) throws IOException, InterruptedException, SQLException {
+        Long comment = request.comment();
+        if (comment != null) {
+            var fetched = approvalComment(scope, issue, request, api.get(scope.comment(comment)));
+            return fetched != null && fetched.id() == comment ? fetched : null;
+        }
+        // A lost POST response is reconciled by the unique bridge-authored marker, never by repeating POST.
+        Comment found = null;
+        for (var item : comments(scope, issue)) {
+            var candidate = approvalComment(scope, issue, request, item);
+            if (candidate != null) {
+                if (found != null) {
+                    throw new IOException("More than one comment matches the unconfirmed approval request");
+                }
+                found = candidate;
+            }
+        }
+        if (found != null) {
+            coordinator.store().confirmApprovalRequest(issue, request, found.id());
+        }
+        return found;
+    }
+
+    private static String requestBody(TaskStore.ApprovalRequest request) {
+        return REQUEST + "\n\n<!-- pi-bridge-approval:" + request.nonce() + " -->";
+    }
+
+    private static @Nullable Comment approvalComment(Scope scope,
+            int issue,
+            TaskStore.ApprovalRequest request,
+            JsonNode node) throws IOException {
+        var user = node.path("user").path("id");
+        boolean observer = user.isIntegralNumber() && user.canConvertToLong() && user.longValue() == scope.observer();
+        if (!observer || !requestBody(request).equals(node.path("body").stringValue(""))) {
+            return null;
+        }
+        var data = checkedComment(scope, issue, node, scope.observer());
+        return data.created().isBefore(scope.since()) ? null : data;
+    }
+
     private void run(Scope scope,
             int issue,
             IssueAssignment event,
@@ -141,19 +265,14 @@ final class GithubIssueControl {
     }
 
     private void verify(Scope scope, int issue, IssueAssignment recorded) throws IOException, InterruptedException {
-        TaskCoordinator.verifyGithubRepository(api, config.coordinator());
-        if (id(api.get("/user").path("id")) != scope.observer()) {
-            throw new IOException("GitHub observer changed during issue authorization");
-        }
+        verifyScope(scope);
         var thread = api.get(scope.issue(issue));
         if (!isOpenIssue(thread, issue)) {
             throw new IOException("Issue is no longer open and eligible");
         }
-        var comment = comment(scope, issue, api.get(scope.comment(recorded.comment())), recorded.followUp());
         IssueAssignment fresh;
         try {
-            var previous = recorded.followUp() ? recorded.options() : null;
-            fresh = comment == null ? null : approve(scope, issue, thread, comment, previous);
+            fresh = recorded.followUp() ? currentFollowUp(scope, issue, thread, recorded) : verifyInitial(scope, issue, thread, recorded);
         } catch (IllegalArgumentException e) {
             throw new IOException("Approved issue options no longer match local policy", e);
         }
@@ -162,19 +281,53 @@ final class GithubIssueControl {
         }
     }
 
+    private void verifyScope(Scope scope) throws IOException, InterruptedException {
+        TaskCoordinator.verifyGithubRepository(api, config.coordinator());
+        if (id(api.get("/user").path("id")) != scope.observer()) {
+            throw new IOException("GitHub observer changed during issue authorization");
+        }
+    }
+
+    private @Nullable IssueAssignment verifyInitial(Scope scope,
+            int issue,
+            JsonNode thread,
+            IssueAssignment event) throws IOException, InterruptedException {
+        TaskStore.ApprovalRequest request;
+        try {
+            request = coordinator.store().approvalRequest(issue);
+        } catch (SQLException e) {
+            throw new IOException("Could not read the recorded approval request", e);
+        }
+        if (request == null || !java.util.Objects.equals(request.comment(), event.comment()) || !request
+                .digest()
+                .equals(revision(thread))) {
+            return null;
+        }
+        var comment = approvalComment(scope, issue, request, api.get(scope.comment(event.comment())));
+        return comment == null ? null : approve(scope, issue, thread, comment, null);
+    }
+
+    private @Nullable IssueAssignment currentFollowUp(Scope scope,
+            int issue,
+            JsonNode thread,
+            IssueAssignment event) throws IOException, InterruptedException {
+        var comment = followUp(scope, issue, api.get(scope.comment(event.comment())));
+        return comment == null ? null : approve(scope, issue, thread, comment, event.options());
+    }
+
     private record Comment(long id, long author, Instant created, Instant updated, String body) {
     }
 
-    private @Nullable Comment comment(Scope scope, int issue, JsonNode node, boolean followUp) throws IOException {
+    private @Nullable Comment followUp(Scope scope, int issue, JsonNode node) throws IOException {
         var user = node.path("user");
-        if (!authorized(scope, user)) {
+        if (!authorized(scope, user) || !node.path("body").stringValue("").replace("\r\n", "\n").startsWith(FOLLOW)) {
             return null;
         }
-        String body = node.path("body").stringValue("");
-        boolean relevant = followUp ? body.replace("\r\n", "\n").startsWith(FOLLOW) : PIN.matcher(body.strip()).matches();
-        if (!relevant) {
-            return null;
-        }
+        var data = checkedComment(scope, issue, node, id(user.path("id")));
+        return data.created().isAfter(scope.since()) ? data : null;
+    }
+
+    private static Comment checkedComment(Scope scope, int issue, JsonNode node, long author) throws IOException {
         String issueUrl = node.path("issue_url").stringValue("");
         if (!issueUrl.equalsIgnoreCase("https://api.github.com" + scope.issue(issue))) {
             throw new IOException("Assignment comment does not belong to this issue");
@@ -184,7 +337,7 @@ final class GithubIssueControl {
         if (updated.isBefore(created)) {
             throw new IOException("Invalid issue comment revision");
         }
-        return created.isAfter(scope.since()) ? new Comment(id(node.path("id")), id(user.path("id")), created, updated, body) : null;
+        return new Comment(id(node.path("id")), author, created, updated, node.path("body").stringValue(""));
     }
 
     private boolean authorized(Scope scope, JsonNode actor) {
@@ -211,29 +364,12 @@ final class GithubIssueControl {
             IssueAssignment.@Nullable Options previous) throws IOException, InterruptedException {
         String endpoint = scope.comment(comment.id()) + "/reactions?content=%2B1&per_page=100";
         String alias = alias("/issues/comments/" + comment.id() + "/reactions");
-        JsonNode approved = null;
-        for (var candidate : api.pages(endpoint, alias)) {
-            var actor = candidate.path("user");
-            if ("+1".equals(candidate
-                    .path("content")
-                    .stringValue(null)) && authorized(scope, actor) && timestamp(candidate, "created_at").isAfter(comment.updated())) {
-                if (approved == null || id(candidate.path("id")) < id(approved.path("id"))) {
-                    approved = candidate;
-                }
-            }
-        }
+        var approved = reaction(scope, endpoint, alias, comment.updated());
         if (approved == null) {
             return null;
         }
-        String raw;
-        if (previous != null) {
-            raw = comment.body().replace("\r\n", "\n").substring(FOLLOW.length());
-        } else {
-            raw = thread.path("body").stringValue("");
-            if (!comment.body().strip().equals("Issue-body-sha256: " + sha256(raw))) {
-                throw new IllegalArgumentException("Issue body changed; pin its current SHA-256 and obtain a fresh approval");
-            }
-        }
+        String text = comment.body().replace("\r\n", "\n");
+        String raw = previous == null ? thread.path("body").stringValue("") : text.substring(FOLLOW.length());
         if (raw.getBytes(StandardCharsets.UTF_8).length > PiBridge.PROMPT_LIMIT) {
             throw new IllegalArgumentException("Issue instructions exceed the UTF-8 prompt limit");
         }
@@ -244,10 +380,40 @@ final class GithubIssueControl {
         var options = config.select(parsed, previous);
         var proof = PiRpc.JSON.writeValueAsString(List.of(id(thread.path("id")), issue, comment.id(), comment.author(), comment
                 .created()
-                .toString(), comment.updated().toString(), sha256(comment.body()), sha256(raw), id(approved.path("id")), id(approved
+                .toString(), comment
+                .updated()
+                .toString(), sha256(comment.body()), previous == null ? revision(thread) : sha256(raw), id(approved.path("id")), id(approved
                 .path("user")
                 .path("id")), timestamp(approved, "created_at").toString()));
         return new IssueAssignment(comment.id(), comment.created(), proof, parsed.prompt(), options, previous != null, false);
+    }
+
+    private @Nullable JsonNode reaction(Scope scope,
+            String endpoint,
+            String alias,
+            Instant after) throws IOException, InterruptedException {
+        JsonNode approved = null;
+        for (var candidate : api.pages(endpoint, alias)) {
+            var actor = candidate.path("user");
+            if ("+1".equals(candidate
+                    .path("content")
+                    .stringValue(null)) && authorized(scope, actor) && timestamp(candidate, "created_at").isAfter(after)) {
+                if (approved == null || id(candidate.path("id")) < id(approved.path("id"))) {
+                    approved = candidate;
+                }
+            }
+        }
+        return approved;
+    }
+
+    private static String revision(JsonNode thread) throws IOException {
+        long issueId = id(thread.path("id"));
+        var title = thread.path("title");
+        var body = thread.path("body");
+        if (!title.isString() || !(body.isString() || body.isNull())) {
+            throw new IOException("Missing GitHub issue revision fields");
+        }
+        return sha256(PiRpc.JSON.writeValueAsString(List.of(issueId, title.stringValue(), body.stringValue(""))));
     }
 
     private String alias(String suffix) {

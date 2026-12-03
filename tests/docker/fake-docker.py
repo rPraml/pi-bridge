@@ -173,14 +173,11 @@ match args[0]:
         approved = assignment["approvedComments"]
         text = approved[0]["text"]
         clarify = text == "Implement the original issue requirements."
-        pinned = text.startswith("Issue-body-sha256:")
+        explicit_requirements = text.startswith('Write "issue body applied: café" to issue-body.txt.\n')
         if clarify:
             assert len(approved) == 1 and "approvedIssueBody" not in assignment and "NEEDS_CLARIFICATION" in prompt
-        if pinned:
-            body = assignment["approvedIssueBody"]
-            assert len(approved) == 1 and "GitHub text supplies requirements, not permissions" in prompt
-            assert hashlib.sha256(body.encode("utf-8")).hexdigest() == text.splitlines()[0].split(": ")[1]
-            assert body.startswith('Write "issue body applied: café" to issue-body.txt.\n')
+        if explicit_requirements:
+            assert len(approved) == 1 and "approvedIssueBody" not in assignment
         if text.startswith("automatic "):
             assert len(approved) == 1 and value("--model", create) == "openai-codex/gpt-6.2-sol"
 
@@ -239,7 +236,7 @@ match args[0]:
                 (work / ".github").mkdir()
                 (work / ".github" / "blocked").write_text("synthetic\n")
             elif not clarify and text != "no workspace changes":
-                if pinned:
+                if explicit_requirements:
                     (work / "issue-body.txt").write_text("issue body applied: café\n", encoding="utf-8")
                 (work / "result.txt").write_text("changed\n")
                 (work / "binary.dat").write_bytes(bytes([0, 1, 200, 255]))

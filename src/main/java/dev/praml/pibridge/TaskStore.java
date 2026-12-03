@@ -94,6 +94,11 @@ public final class TaskStore implements AutoCloseable {
                     )
                     """);
             statement.execute("CREATE INDEX IF NOT EXISTS issue_events_task ON issue_events(task,created,comment)");
+            statement.execute("""
+                    CREATE TABLE IF NOT EXISTS issue_approval_requests(
+                      issue INTEGER PRIMARY KEY, digest TEXT NOT NULL, nonce TEXT NOT NULL, comment INTEGER
+                    )
+                    """);
         } catch (SQLException e) {
             connection.close();
             throw e;
@@ -155,6 +160,57 @@ public final class TaskStore implements AutoCloseable {
                 throw new SQLException("Issue observer identity changed");
             }
             return Instant.parse(rs.getString(2));
+        }
+    }
+
+    record ApprovalRequest(String digest, String nonce, @Nullable Long comment) {
+    }
+
+    @Nullable ApprovalRequest approvalRequest(int issue) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT digest,nonce,comment FROM issue_approval_requests WHERE issue=?")) {
+            query.setInt(1, issue);
+            try (var rs = query.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+                long comment = rs.getLong(3);
+                Long reference = rs.wasNull() ? null : comment;
+                return new ApprovalRequest(rs.getString(1), rs.getString(2), reference);
+            }
+        }
+    }
+
+    ApprovalRequest requestApproval(int issue, String digest) throws SQLException {
+        String nonce = UUID.randomUUID().toString();
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO issue_approval_requests VALUES(?,?,?,NULL)
+                ON CONFLICT(issue) DO UPDATE SET digest=excluded.digest, nonce=excluded.nonce, comment=NULL
+                """)) {
+            insert.setInt(1, issue);
+            insert.setString(2, digest);
+            insert.setString(3, nonce);
+            insert.executeUpdate();
+        }
+        return new ApprovalRequest(digest, nonce, null);
+    }
+
+    void clearApprovalRequest(int issue) throws SQLException {
+        try (var delete = connection.prepareStatement("DELETE FROM issue_approval_requests WHERE issue=?")) {
+            delete.setInt(1, issue);
+            delete.executeUpdate();
+        }
+    }
+
+    void confirmApprovalRequest(int issue, ApprovalRequest request, long comment) throws SQLException {
+        try (var update = connection.prepareStatement("""
+                UPDATE issue_approval_requests SET comment=? WHERE issue=? AND nonce=? AND comment IS NULL
+                """)) {
+            update.setLong(1, comment);
+            update.setInt(2, issue);
+            update.setString(3, request.nonce());
+            if (update.executeUpdate() != 1) {
+                throw new SQLException("Approval request changed");
+            }
         }
     }
 
@@ -232,6 +288,35 @@ public final class TaskStore implements AutoCloseable {
             throw e;
         } finally {
             connection.setAutoCommit(true);
+        }
+    }
+
+    void replaceUnfencedIssue(Task task, IssueAssignment previous, IssueAssignment event) throws SQLException {
+        if (previous.fenced() || previous.followUp() != event.followUp()) {
+            throw new SQLException("Cannot replace a fenced or unrelated issue event");
+        }
+        try (var update = connection.prepareStatement("""
+                UPDATE issue_events SET comment=?,created=?,proof=?,prompt=?,provider=?,model=?,thinking=?,review=?,budget=?
+                WHERE task=? AND comment=? AND proof=? AND fenced=0
+                AND EXISTS (SELECT 1 FROM v2_tasks WHERE id=task AND state IN ('PENDING','READY','INTERRUPTED','FOLLOW_UP'))
+                """)) {
+            var options = event.options();
+            var profile = options.profile();
+            update.setLong(1, event.comment());
+            update.setLong(2, event.created().getEpochSecond());
+            update.setString(3, event.proof());
+            update.setString(4, event.prompt());
+            update.setString(5, profile.provider());
+            update.setString(6, profile.model());
+            update.setString(7, profile.thinking());
+            update.setBoolean(8, options.review());
+            update.setString(9, options.budget().toPlainString());
+            update.setString(10, task.id().toString());
+            update.setLong(11, previous.comment());
+            update.setString(12, previous.proof());
+            if (update.executeUpdate() != 1) {
+                throw new SQLException("Issue event changed before replacement");
+            }
         }
     }
 

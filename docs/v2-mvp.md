@@ -121,8 +121,9 @@ Use a separate private coordinator root and dedicated clone per repository.
 The configuration file must be canonical, regular and mode `0600`; keep it in
 an administrator-controlled directory. `acceptNativeIssueExecution` is an
 explicit acceptance of full native account access, not an isolation boundary.
-The poller uses the saved host `gh` login, reads GitHub only, and does not ask
-Pi to publish. Do not use a production task to test it.
+The poller uses the saved host `gh` login. Its only GitHub write is creating the
+approval comment (the login needs permission to comment on the issue). It does
+not ask Pi to publish. Do not use a production task to test it.
 
 Example configuration (substitute IDs, local paths and an installed allowlisted
 model; `standard` is a local alias):
@@ -155,17 +156,12 @@ model; `standard` is a local alias):
    a thinking level must be allowed for that alias. Budget is in USD and the
    configured default is also the ceiling. Review and budget are stored
    intent, not an implemented review workflow or hard spending cap.
-2. An authorized user comments `Issue-body-sha256: <64 lowercase hex>` on one
-   line, hashing the exact UTF-8 body returned by GitHub. Another authorized
-   user (or the same user) adds 👍 to that comment **after** its revision's
-   timestamp. GitHub only reports whole seconds; wait at least one full
-   second. The issue's remaining body, excluding directives, is the prompt.
-   A body edit requires a new pin and approval. For a CLI hash of the exact
-   body (no added newline):
-
-   ```sh
-   gh api repos/owner/example/issues/42 | python3 -c 'import hashlib,json,sys; print(hashlib.sha256(json.load(sys.stdin)["body"].encode()).hexdigest())'
-   ```
+2. For a new issue opened by an authorized user, the bridge posts an approval
+   comment automatically. Add 👍 to that comment to approve the current issue
+   revision. For older issues or issues opened by someone outside the allowlist,
+   an authorized 👍 on the issue requests the approval comment; it does not
+   launch work. Nobody calculates or enters a hash. After editing the title or
+   body, wait for the new approval comment and react to that one instead.
 
 3. To add work to that task once it has an existing session, start a new
    comment with `pi-bridge: continue`, put the new instructions on the
@@ -177,16 +173,35 @@ model; `standard` is a local alias):
    coordinator. Follow-ups inherit the task's effective options and cannot
    change them. Edits to consumed comments never create a new turn.
 
-The caller and approver must both be GitHub `User` records with allowlisted
-numeric IDs. The live observer ID, bots, PR threads, and comments at or before
-activation are excluded. The bridge re-reads the issue, comment and reactions
-before the durable handoff, before launching Pi, and after startup immediately
-before fencing the prompt. REST reads and an RPC send are not atomic;
-ambiguous or changed evidence does not authorize work.
-Already staged events are retried only against the same evidence after a
-transient API failure. Revoked or edited staged assignments require operator
-reconciliation rather than a silent replacement. Invalid options identify the
-issue and comment in foreground stderr; no status comments are posted.
+The author of a follow-up and all approvers must be GitHub `User` records with
+allowlisted numeric IDs. Observer and bot reactions are excluded, as are PR
+threads and old instructions. The bridge only trusts an approval comment whose
+recorded ID, author, issue and exact text it can verify. The reaction must be
+strictly later than the comment's revision timestamp; if GitHub reports the
+same second, remove and re-add the reaction.
+
+The [REST Reactions API](https://docs.github.com/en/rest/reactions/reactions#list-reactions-for-an-issue)
+provides the reactor's ID and a timestamp, not the content revision that they
+saw. The issue's general `updated_at` is not a body revision ID. Even
+[GraphQL's edit metadata](https://docs.github.com/en/graphql/reference/issues)
+does not attach a content version to a reaction. The bridge therefore gives
+each observed title/body snapshot its own approval comment and keeps its digest
+in SQLite. An already observed edit invalidates the old approval, even if the
+old bytes are restored later. REST polling cannot distinguish an edit and exact
+restoration that both occur between reads.
+
+The bridge re-reads the issue, comment and reactions before staging, before
+launch and immediately before fencing the prompt. REST reads and an RPC send
+are not atomic. A freshly approved revision can replace a staged event only
+before the prompt fence and after the task is confirmed stopped. Once fenced,
+changed evidence stops recovery rather than replaying the assignment. Invalid
+options are reported in foreground stderr.
+
+An approval-comment POST is fenced in SQLite. If its response is lost, the
+bridge looks for its unique marker and verified author and does not repeat the
+write. If the comment cannot be found, inspect locally; a new issue revision
+can get a new request. An in-flight assignment recorded by the old approval
+protocol is not silently replayed.
 
 After an unclean same-boot exit use
 `issues recover CONFIG OWNER/REPO ISSUE --confirm-stopped` only after verifying
