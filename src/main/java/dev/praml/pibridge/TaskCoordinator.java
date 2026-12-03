@@ -56,6 +56,14 @@ final class TaskCoordinator implements AutoCloseable {
         @Nullable Long find(Config config, String branch) throws IOException, InterruptedException;
     }
 
+    @FunctionalInterface
+    interface Authorization {
+        void verify() throws IOException, InterruptedException;
+    }
+
+    private record IssueRun(IssueAssignment event, Authorization authorization) {
+    }
+
     private final Path root;
     private final FileChannel lock;
     private final TaskStore store;
@@ -122,9 +130,33 @@ final class TaskCoordinator implements AutoCloseable {
         }
     }
 
+    TaskStore store() {
+        return store; // Callers hold this coordinator's installation lock.
+    }
+
+    boolean stage(int issue, IssueAssignment event) throws IOException, SQLException, InterruptedException {
+        checkShutdown();
+        worktrees.verifyOrigin(config.repository());
+        return store.stageIssue(config.repository(), issue, worktrees.branch(issue), worktrees.path(issue), event);
+    }
+
+    TaskStore.Task runIssue(int issue,
+            IssueAssignment event,
+            Authorization authorization,
+            boolean confirmedStopped) throws IOException, SQLException, InterruptedException, RpcFailure {
+        return run(issue, null, confirmedStopped, new IssueRun(event, authorization));
+    }
+
     TaskStore.Task run(int issue,
             @Nullable String submission,
             boolean confirmedStopped) throws IOException, SQLException, InterruptedException, RpcFailure {
+        return run(issue, submission, confirmedStopped, null);
+    }
+
+    private TaskStore.Task run(int issue,
+            @Nullable String submission,
+            boolean confirmedStopped,
+            @Nullable IssueRun issueRun) throws IOException, SQLException, InterruptedException, RpcFailure {
         checkShutdown();
         worktrees.verifyOrigin(config.repository());
         Execution execution;
@@ -140,6 +172,10 @@ final class TaskCoordinator implements AutoCloseable {
         var task = execution.task();
         State state = task.state();
         verifyTask(task, issue);
+        var event = store.latestIssueEvent(task.id()).orElse(null);
+        if ((issueRun == null && event != null) || (issueRun != null && !issueRun.event().equals(event))) {
+            throw new IOException("GitHub task requires fresh authorization for its recorded event");
+        }
         if (state == State.CLOSED || state == State.CLEANUP_PENDING || (state == State.DONE && task.prNumber() != null)) {
             return task; // Cleanup/review are not coordinator responsibilities.
         }
@@ -173,10 +209,11 @@ final class TaskCoordinator implements AutoCloseable {
                 execution = advance(execution, State.PREPARING, base, boot, 0, 0, null, null);
                 worktrees.prepare(issue, base);
             }
-            case STARTING, RUNNING, INTERRUPTED -> worktrees.verifyRecoveryBase(issue, requiredBase(execution));
+            case READY, FOLLOW_UP, STARTING, RUNNING, INTERRUPTED -> worktrees.verifyRecoveryBase(issue, requiredBase(execution));
             default -> throw new IOException("Task state belongs to another workflow");
         }
         if (state == State.PENDING || state == State.PREPARING) {
+            execution = advance(execution, State.READY, execution.base(), null, 0, 0, null, null);
             // Preparation may take minutes. Re-read remote evidence before the first prompt.
             Long discovered = remote.find(config, task.branch());
             if (discovered != null) {
@@ -187,7 +224,11 @@ final class TaskCoordinator implements AutoCloseable {
             }
         }
         Path resume = task.sessionPath() == null ? null : Path.of(task.sessionPath());
-        if (resume != null && !continuable(execution, resume, issue)) {
+        boolean newFollowUp = event != null && event.followUp() && !event.fenced();
+        if (newFollowUp && resume == null) {
+            throw new IOException("Follow-up has no recorded Pi session");
+        }
+        if (resume != null && !newFollowUp && !continuable(execution, resume, issue)) {
             var evidence = new Checkpoint(execution.base(), null, 0, execution.continuations(), task.sessionPath(), null);
             var blocked = store.advance(execution, State.RECOVERY_REQUIRED, evidence);
             return blocked.task();
@@ -195,7 +236,16 @@ final class TaskCoordinator implements AutoCloseable {
         if (state == State.RUNNING && resume == null) {
             throw new IOException("Missing durable Pi prompt fence");
         }
-        return execute(issue, execution, resume, state == State.STARTING || state == State.INTERRUPTED);
+        if (issueRun != null) {
+            issueRun.authorization().verify();
+        }
+        var profile = event == null ? config.profile() : event.options().profile();
+        String prompt = resume == null ? execution.prompt() : RECOVERY;
+        if (newFollowUp && event != null) {
+            prompt = event.prompt();
+        }
+        boolean reuseSlot = state == State.STARTING || state == State.INTERRUPTED;
+        return execute(issue, execution, resume, reuseSlot, profile, prompt, resume != null && !newFollowUp);
     }
 
     private boolean continuable(Execution execution, Path session, int issue) throws IOException {
@@ -208,15 +258,17 @@ final class TaskCoordinator implements AutoCloseable {
     private TaskStore.Task execute(int issue,
             Execution execution,
             @Nullable Path resume,
-            boolean reuseEmptySlot) throws SQLException, IOException, InterruptedException, RpcFailure {
+            boolean reuseEmptySlot,
+            NativePiRunner.Profile profile,
+            String prompt,
+            boolean recovery) throws SQLException, IOException, InterruptedException, RpcFailure {
         checkShutdown();
         var task = execution.task();
         String base = requiredBase(execution);
         int count = execution.continuations();
         var starting = advance(execution, State.STARTING, base, boot, 0, count, task.sessionPath(), null);
         try {
-            String prompt = LOCAL_ONLY + (resume == null ? execution.prompt() : RECOVERY);
-            int nextCount = count + (resume == null ? 0 : 1);
+            int nextCount = count + (recovery ? 1 : 0);
             NativePiRunner.PromptFence fence = (session, pid) -> {
                 try {
                     advance(starting, State.RUNNING, base, boot, pid, nextCount, session.toString(), null);
@@ -226,7 +278,7 @@ final class TaskCoordinator implements AutoCloseable {
             };
             Path checkout = worktrees.path(issue);
             var mode = NativePiRunner.Mode.CODING;
-            var result = runner.run(checkout, task.id(), resume, config.profile(), mode, prompt, reuseEmptySlot, fence);
+            var result = runner.run(checkout, task.id(), resume, profile, mode, LOCAL_ONLY + prompt, reuseEmptySlot, fence);
             // NativePiRunner returns only after RPC shutdown and observed process cleanup.
             var current = store.execution(task.id());
             State next = result.outcome() == NativePiRunner.Outcome.COMPLETED ? State.DONE : State.FAILED;
@@ -293,7 +345,7 @@ final class TaskCoordinator implements AutoCloseable {
         return store.advance(current, next, new Checkpoint(base, bootId, pid, continuations, session, pr));
     }
 
-    static @Nullable Long findPullRequest(GithubApi api, Config config, String branch) throws IOException, InterruptedException {
+    static String verifyGithubRepository(GithubApi api, Config config) throws IOException, InterruptedException {
         String repo = "/repos/" + config.repository();
         var repository = api.get(repo);
         if (!matchesId(repository, config.repositoryId()) || !config
@@ -303,6 +355,11 @@ final class TaskCoordinator implements AutoCloseable {
                 .equals(repository.path("default_branch").stringValue(null))) {
             throw new IOException("Configured GitHub repository identity or default branch changed");
         }
+        return repo;
+    }
+
+    static @Nullable Long findPullRequest(GithubApi api, Config config, String branch) throws IOException, InterruptedException {
+        String repo = verifyGithubRepository(api, config);
         String owner = config.repository().substring(0, config.repository().indexOf('/'));
         String scope = URLEncoder.encode(owner + ":" + branch, StandardCharsets.UTF_8);
         var prs = api.pages(repo + "/pulls?state=all&per_page=100&head=" + scope, "/repositories/" + config.repositoryId() + "/pulls");

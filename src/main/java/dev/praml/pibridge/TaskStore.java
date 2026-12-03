@@ -1,6 +1,7 @@
 package dev.praml.pibridge;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -23,7 +24,7 @@ import org.jspecify.annotations.Nullable;
 public final class TaskStore implements AutoCloseable {
     public enum State {
         PENDING, PREPARING, STARTING, RUNNING, INTERRUPTED, // Reserved for separate conversation, quota and review orchestration.
-        WAITING_INPUT, WAITING_QUOTA, WAITING_BUDGET, REVIEWING, DONE, FAILED, RECOVERY_REQUIRED, CLEANUP_PENDING, CLOSED;
+        WAITING_INPUT, WAITING_QUOTA, WAITING_BUDGET, REVIEWING, READY, FOLLOW_UP, DONE, FAILED, RECOVERY_REQUIRED, CLEANUP_PENDING, CLOSED;
     }
 
     public record Task(UUID id, String repository, long issueNumber, State state, // Task identity and current state.
@@ -80,6 +81,19 @@ public final class TaskStore implements AutoCloseable {
                       config TEXT NOT NULL
                     )
                     """);
+            statement.execute("""
+                    CREATE TABLE IF NOT EXISTS issue_activation(
+                      singleton INTEGER PRIMARY KEY CHECK(singleton=1), observer INTEGER NOT NULL, since TEXT NOT NULL
+                    )
+                    """);
+            statement.execute("""
+                    CREATE TABLE IF NOT EXISTS issue_events(
+                      comment INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES v2_tasks(id), created INTEGER NOT NULL,
+                      proof TEXT NOT NULL, prompt TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, thinking TEXT NOT NULL,
+                      review INTEGER NOT NULL, budget TEXT NOT NULL, follow_up INTEGER NOT NULL, fenced INTEGER NOT NULL DEFAULT 0
+                    )
+                    """);
+            statement.execute("CREATE INDEX IF NOT EXISTS issue_events_task ON issue_events(task,created,comment)");
         } catch (SQLException e) {
             connection.close();
             throw e;
@@ -111,13 +125,108 @@ public final class TaskStore implements AutoCloseable {
                 return existing;
             }
             var created = create(repo, issue, branch, worktree);
-            try (var insert = connection.prepareStatement("INSERT INTO v2_execution(id,prompt) VALUES(?,?)")) {
-                insert.setString(1, created.id().toString());
-                insert.setString(2, prompt);
-                insert.executeUpdate();
-            }
+            insertExecution(created.id(), prompt);
             connection.commit();
             return execution(created.id());
+        } catch (SQLException | RuntimeException e) {
+            connection.rollback();
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
+        }
+    }
+
+    private void insertExecution(UUID id, String prompt) throws SQLException {
+        try (var insert = connection.prepareStatement("INSERT INTO v2_execution(id,prompt) VALUES(?,?)")) {
+            insert.setString(1, id.toString());
+            insert.setString(2, prompt);
+            insert.executeUpdate();
+        }
+    }
+
+    Instant activateIssues(long observer, Instant now) throws SQLException {
+        try (var insert = connection.prepareStatement("INSERT OR IGNORE INTO issue_activation VALUES(1,?,?)")) {
+            insert.setLong(1, observer);
+            insert.setString(2, now.toString());
+            insert.executeUpdate();
+        }
+        try (var statement = connection.createStatement(); var rs = statement.executeQuery("SELECT observer,since FROM issue_activation")) {
+            if (!rs.next() || rs.getLong(1) != observer) {
+                throw new SQLException("Issue observer identity changed");
+            }
+            return Instant.parse(rs.getString(2));
+        }
+    }
+
+    Optional<IssueAssignment> latestIssueEvent(UUID task) throws SQLException {
+        String sql = "SELECT * FROM issue_events WHERE task=? ORDER BY created DESC,comment DESC LIMIT 1";
+        try (var query = connection.prepareStatement(sql)) {
+            query.setString(1, task.toString());
+            try (var rs = query.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                var profile = new NativePiRunner.Profile(rs.getString("provider"), rs.getString("model"), rs.getString("thinking"));
+                var options = new IssueAssignment.Options(profile, rs.getBoolean("review"), new BigDecimal(rs.getString("budget")));
+                var created = Instant.ofEpochSecond(rs.getLong("created"));
+                long comment = rs.getLong("comment");
+                String proof = rs.getString("proof");
+                String prompt = rs.getString("prompt");
+                boolean followUp = rs.getBoolean("follow_up");
+                boolean fenced = rs.getBoolean("fenced");
+                var event = new IssueAssignment(comment, created, proof, prompt, options, followUp, fenced);
+                return Optional.of(event);
+            }
+        }
+    }
+
+    boolean stageIssue(String repo, int issue, String branch, Path worktree, IssueAssignment event) throws SQLException {
+        connection.setAutoCommit(false);
+        try {
+            var task = find(repo, issue).orElse(null);
+            if (task == null && !event.followUp()) {
+                task = create(repo, issue, branch, worktree);
+                insertExecution(task.id(), event.prompt());
+            } else if (task != null && event.followUp() && task.state() == State.DONE && task.prNumber() == null) {
+                var previous = latestIssueEvent(task.id()).orElse(null);
+                if (previous == null || !previous.fenced() || !event.follows(previous) || !event.options().equals(previous.options())) {
+                    connection.rollback();
+                    return false;
+                }
+                if (!transition(task.id(), State.DONE, State.FOLLOW_UP)) {
+                    throw new SQLException("Task changed before follow-up");
+                }
+                try (var reset = connection.prepareStatement("UPDATE v2_execution SET continuations=0 WHERE id=?")) {
+                    reset.setString(1, task.id().toString());
+                    reset.executeUpdate();
+                }
+            } else {
+                connection.rollback();
+                return false;
+            }
+            try (var insert = connection.prepareStatement("""
+                    INSERT OR IGNORE INTO issue_events(comment,task,created,proof,prompt,provider,model,thinking,review,budget,follow_up)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    """)) {
+                var options = event.options();
+                insert.setLong(1, event.comment());
+                insert.setString(2, task.id().toString());
+                insert.setLong(3, event.created().getEpochSecond());
+                insert.setString(4, event.proof());
+                insert.setString(5, event.prompt());
+                insert.setString(6, options.profile().provider());
+                insert.setString(7, options.profile().model());
+                insert.setString(8, options.profile().thinking());
+                insert.setBoolean(9, options.review());
+                insert.setString(10, options.budget().toPlainString());
+                insert.setBoolean(11, event.followUp());
+                if (insert.executeUpdate() != 1) {
+                    connection.rollback();
+                    return false;
+                }
+            }
+            connection.commit();
+            return true;
         } catch (SQLException | RuntimeException e) {
             connection.rollback();
             throw e;
@@ -139,6 +248,18 @@ public final class TaskStore implements AutoCloseable {
                 var boot = rs.getString("boot");
                 return new Execution(task, prompt, base, boot, rs.getLong("pid"), rs.getInt("continuations"));
             }
+        }
+    }
+
+    List<Integer> unsettledIssues() throws SQLException {
+        try (var statement = connection.createStatement(); var rs = statement.executeQuery("""
+                SELECT issue_number FROM v2_tasks JOIN v2_execution USING(id) WHERE state IN ('PREPARING','STARTING','RUNNING')
+                """)) {
+            var issues = new ArrayList<Integer>();
+            while (rs.next()) {
+                issues.add(Math.toIntExact(rs.getLong(1)));
+            }
+            return List.copyOf(issues);
         }
     }
 
@@ -176,6 +297,15 @@ public final class TaskStore implements AutoCloseable {
             if (task.executeUpdate() != 1 || meta.executeUpdate() != 1) {
                 throw new SQLException("Coordinator state changed");
             }
+            if (next == State.RUNNING) {
+                try (var fence = connection.prepareStatement("""
+                        UPDATE issue_events SET fenced=1 WHERE comment=(
+                          SELECT comment FROM issue_events WHERE task=? ORDER BY created DESC,comment DESC LIMIT 1)
+                        """)) {
+                    fence.setString(1, id);
+                    fence.executeUpdate();
+                }
+            }
             connection.commit();
             return execution(current.task().id());
         } catch (SQLException | RuntimeException e) {
@@ -189,7 +319,8 @@ public final class TaskStore implements AutoCloseable {
     private static boolean allowed(State from, State to) {
         return switch (from) {
             case PENDING -> to == State.PREPARING || to == State.DONE;
-            case PREPARING -> to == State.PREPARING || to == State.STARTING || to == State.DONE;
+            case PREPARING -> to == State.PREPARING || to == State.READY || to == State.DONE;
+            case READY, FOLLOW_UP -> to == State.STARTING || to == State.DONE || to == State.RECOVERY_REQUIRED;
             case STARTING -> List.of(State.STARTING, State.RUNNING, State.INTERRUPTED, State.DONE, State.RECOVERY_REQUIRED).contains(to);
             case RUNNING -> List.of(State.STARTING, State.DONE, State.FAILED, State.INTERRUPTED, State.RECOVERY_REQUIRED).contains(to);
             case INTERRUPTED -> to == State.STARTING || to == State.DONE || to == State.RECOVERY_REQUIRED;

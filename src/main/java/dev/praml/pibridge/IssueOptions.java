@@ -19,7 +19,7 @@ public record IssueOptions(@Nullable String model, @Nullable String thinking, @N
     private static final Pattern DIRECTIVE = Pattern.compile(DIRECTIVE_REGEX, Pattern.CASE_INSENSITIVE);
     private static final Pattern MODEL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._/-]{0,127}");
     private static final Pattern FENCE = Pattern.compile("^ {0,3}(`{3,}|~{3,}).*$");
-    private static final List<String> THINKING = List.of("off", "minimal", "low", "medium", "high", "xhigh");
+    private static final List<String> THINKING = List.of("off", "minimal", "low", "medium", "high", "xhigh", "max");
 
     public static IssueOptions parse(String approvedText) {
         if (approvedText == null) {
@@ -30,6 +30,7 @@ public record IssueOptions(@Nullable String model, @Nullable String thinking, @N
         Boolean review = null;
         BigDecimal budget = null;
         List<String> prompt = new ArrayList<>();
+        var seen = new java.util.HashSet<String>();
         char fence = 0;
         int fenceLength = 0;
         String[] lines = approvedText.split("\\R", -1);
@@ -59,6 +60,9 @@ public record IssueOptions(@Nullable String model, @Nullable String thinking, @N
                 continue;
             }
             String key = m.group(1).toLowerCase(Locale.ROOT);
+            if (!seen.add(key)) {
+                throw new IllegalArgumentException("Duplicate " + key + " option");
+            }
             String value = m.group(2).trim();
             if (value.isEmpty()) {
                 throw new IllegalArgumentException("Missing " + key + " value");
@@ -83,6 +87,9 @@ public record IssueOptions(@Nullable String model, @Nullable String thinking, @N
                 };
                 case "budget" -> {
                     try {
+                        if (!value.matches("[0-9]{1,5}(?:\\.[0-9]{1,6})?")) {
+                            throw new NumberFormatException();
+                        }
                         budget = new BigDecimal(value);
                     } catch (NumberFormatException e) {
                         throw new IllegalArgumentException("Invalid budget", e);

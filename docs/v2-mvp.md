@@ -1,15 +1,15 @@
 # pi-bridge 2.0 – agreed MVP
 
 Status: implementation in progress. PR [#36](https://github.com/rPraml/pi-bridge/pull/36)
-contains tested v2 components and an explicit, local foreground coordinator,
-not an installable v2 dispatcher. Do not start the old dispatcher.
+contains a local coordinator and an opt-in foreground GitHub issue intake.
+There is no service installation in this milestone. Do not start the old dispatcher.
 
 ## Operating model
 - Dedicated host account `pi-agent`, normal local Pi installation and developer
   tools (`git`, `gh`, `ssh`, Maven, npm, Docker, Pi extensions and subagents).
 - The GitHub issue is the conversation and control interface.
-- Authorized 👍-approved assignment comments initiate tasks; subsequent answers
-  by authorized developers to active clarification requests need no additional 👍.
+- Authorized 👍-approved assignment and follow-up comments drive tasks. A future
+  clarification workflow may accept authorized answers without additional 👍.
 - Issue descriptions are context, not independent task authorization.
 - Approved comments are assembled in chronological order. Ignore bot-authored
   status comments as instructions.
@@ -35,9 +35,9 @@ not an installable v2 dispatcher. Do not start the old dispatcher.
 
 ## Implemented components
 
-- `IssueOptions` parses standalone directives outside fenced blocks. It does not
-  authenticate input or enforce local model policy; its caller must pass a
-  verified snapshot and resolve options against trusted configuration.
+- `IssueOptions` parses standalone directives outside fenced blocks and rejects
+  duplicates. The GitHub intake authenticates the snapshot and resolves options
+  against trusted configuration before claiming it.
 - `NativePiRunner` uses installed Pi **1.7.0** RPC over JSONL, validates the
   effective provider/model/thinking level before prompting, and disables Pi's
   RPC-level auto-retry. This is not a guard against provider-internal retries.
@@ -113,17 +113,94 @@ coordinator run ROOT CLONE OWNER/REPO REPO-ID BASE-BRANCH PI AGENT-DIR PROVIDER 
   effect and a SQLite commit cannot be made atomic; the coordinator never
   guesses that an unconfirmed action is safe to repeat.
 
+## GitHub issue control
+
+`issues poll /absolute/config.json [--once]` is an explicit, foreground opt-in.
+A poll visits the configured repositories serially (default interval: 30s).
+Use a separate private coordinator root and dedicated clone per repository.
+The configuration file must be canonical, regular and mode `0600`; keep it in
+an administrator-controlled directory. `acceptNativeIssueExecution` is an
+explicit acceptance of full native account access, not an isolation boundary.
+The poller uses the saved host `gh` login, reads GitHub only, and does not ask
+Pi to publish. Do not use a production task to test it.
+
+Example configuration (substitute IDs, local paths and an installed allowlisted
+model; `standard` is a local alias):
+
+```json
+{
+  "acceptNativeIssueExecution": true,
+  "pollSeconds": 30,
+  "repositories": [{
+    "root": "/srv/pi-bridge/example",
+    "clone": "/srv/clones/example",
+    "repository": "owner/example",
+    "repositoryId": 123,
+    "baseBranch": "main",
+    "pi": "/usr/local/bin/pi",
+    "agentDir": "/srv/pi-agent/config",
+    "users": [456, 789],
+    "models": {
+      "standard": {"provider": "your-provider", "id": "installed-model-id", "thinking": ["low", "high"]}
+    },
+    "defaults": {"model": "standard", "thinking": "low", "review": false, "budget": 5}
+  }]
+}
+```
+
+1. After the first poll establishes the repository's activation time, put the
+   assignment in an open **issue**. At the start of separate lines, optionally
+   specify `model: standard`, `thinking: high`, `review: no`, or `budget: 2.5`.
+   Omitted values use the local defaults. Model values are configured aliases;
+   a thinking level must be allowed for that alias. Budget is in USD and the
+   configured default is also the ceiling. Review and budget are stored
+   intent, not an implemented review workflow or hard spending cap.
+2. An authorized user comments `Issue-body-sha256: <64 lowercase hex>` on one
+   line, hashing the exact UTF-8 body returned by GitHub. Another authorized
+   user (or the same user) adds 👍 to that comment **after** its revision's
+   timestamp. GitHub only reports whole seconds; wait at least one full
+   second. The issue's remaining body, excluding directives, is the prompt.
+   A body edit requires a new pin and approval. For a CLI hash of the exact
+   body (no added newline):
+
+   ```sh
+   gh api repos/owner/example/issues/42 | python3 -c 'import hashlib,json,sys; print(hashlib.sha256(json.load(sys.stdin)["body"].encode()).hexdigest())'
+   ```
+
+3. To add work to that task once it has an existing session, start a new
+   comment with `pi-bridge: continue`, put the new instructions on the
+   following lines, and obtain a fresh 👍. Eligible turns are ordered by
+   creation time and then comment ID. Send approvals in that order; an older
+   comment approved after a newer turn has been claimed will not be replayed.
+   The same session and worktree are reused after the preceding turn settles
+   successfully, provided no remote task branch or associated PR stops the
+   coordinator. Follow-ups inherit the task's effective options and cannot
+   change them. Edits to consumed comments never create a new turn.
+
+The caller and approver must both be GitHub `User` records with allowlisted
+numeric IDs. The live observer ID, bots, PR threads, and comments at or before
+activation are excluded. The bridge re-reads the issue, comment and reactions
+before the durable handoff and again before launching Pi. REST reads and a Pi
+launch are not atomic; ambiguous or changed evidence does not authorize work.
+Already staged events are retried only against the same evidence after a
+transient API failure. Revoked or edited staged assignments require operator
+reconciliation rather than a silent replacement. Invalid options identify the
+issue and comment in foreground stderr; no status comments are posted.
+
+After an unclean same-boot exit use
+`issues recover CONFIG OWNER/REPO ISSUE --confirm-stopped` only after verifying
+that the old Git/Pi process tree stopped. The same authorization and prompt
+fences apply. The local `coordinator run` command cannot drive GitHub-owned
+tasks. No task or turn is resubmitted just because the process restarted.
+
 ## Remaining integration and release gates
 
-1. Bind authorized comment revisions and adopted issue bodies to durable claims,
-   including immutable effective model/review/budget policy and revalidation.
-2. Connect intake to the coordinator and implement clarification and quota
-   wake-up transactions. Use verified provider evidence and persistent account
-   backoff, not message text.
-3. Connect publication, report idempotency, review orchestration and scheduled
+1. Implement clarification and quota wake-up transactions. Use verified
+   provider evidence and persistent account backoff, not message text.
+2. Connect publication, report idempotency, review orchestration and scheduled
    cleanup, including private session retention or deletion.
-4. Replace the old CLI and remove the v1 dispatcher and its obsolete tests/docs
-   only when v2's end-to-end synthetic and native runtime checks cover the switch.
+3. Replace the old CLI and remove the old dispatcher and its obsolete tests/docs
+   only when end-to-end synthetic and native runtime checks cover the switch.
 
 Until these gates pass, do not install v2 or point it at the old SQLite file.
 
