@@ -8,6 +8,7 @@ import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.DoubleSupplier;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -18,6 +19,10 @@ final class IssueControlCli {
     }
 
     static int run(String[] args, Map<String, String> env, PrintStream err) {
+        return run(args, env, err, Clock.systemUTC(), Math::random);
+    }
+
+    static int run(String[] args, Map<String, String> env, PrintStream err, Clock clock, DoubleSupplier jitter) {
         try {
             if (args.length < 3) {
                 throw new IllegalArgumentException("Expected issues poll or issues recover; see --help");
@@ -28,8 +33,8 @@ final class IssueControlCli {
                 throw new IllegalArgumentException("Invalid issues command; see --help");
             }
             var config = IssueControlConfig.read(Path.of(args[2]));
-            var api = GithubApi.configure(env, Clock.systemUTC());
-            try (var opened = new Opened()) {
+            var api = GithubApi.configure(env, clock);
+            try (var opened = new Opened(clock, jitter)) {
                 for (var repo : config.repositories()) {
                     opened.add(api, repo, err);
                 }
@@ -91,11 +96,28 @@ final class IssueControlCli {
 
     private static final class Opened implements AutoCloseable {
         private final List<Managed> repositories = new ArrayList<>();
+        private final Clock clock;
+        private final DoubleSupplier jitter;
+
+        Opened(Clock clock, DoubleSupplier jitter) {
+            this.clock = clock;
+            this.jitter = jitter;
+        }
+
+        private boolean cooling(String account) throws SQLException {
+            long now = clock.millis();
+            for (var repo : repositories) {
+                if (repo.coordinator().store().quotaUntil(account) > now) {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         void add(GithubApi api, IssueControlConfig.Repository repo, PrintStream err) throws IOException, SQLException {
             TaskCoordinator.PullRequests remote = (cfg, branch) -> TaskCoordinator.findPullRequest(api, cfg, branch);
-            var coordinator = TaskCoordinator.open(repo.root(), repo.coordinator(), remote);
-            var control = new GithubIssueControl(api, repo, coordinator, err);
+            var coordinator = TaskCoordinator.open(repo.root(), repo.coordinator(), remote, clock, jitter);
+            var control = new GithubIssueControl(api, repo, coordinator, err, this::cooling);
             repositories.add(new Managed(repo.coordinator().repository(), coordinator, control));
         }
 

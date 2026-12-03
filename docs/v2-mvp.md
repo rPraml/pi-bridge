@@ -209,10 +209,81 @@ that the old Git/Pi process tree stopped. The same authorization and prompt
 fences apply. The local `coordinator run` command cannot drive GitHub-owned
 tasks. No task or turn is resubmitted just because the process restarted.
 
+## Native quota continuation (opt-in)
+
+Pi 1.7.0 [RPC events](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/json.md)
+expose the assistant stop reason and settlement, but not a structured provider
+status, error code or reset deadline. Pi's retry events contain retry-loop
+timings and error strings, not authoritative quota evidence. The coordinator
+does not parse assistant text, error strings or tool output as provider signals.
+
+An explicitly prepared **unbundled Pi 1.7.0** copy can use the existing reviewed
+Codex SSE hooks with `worker/native-quota-runtime.mjs`. Prepare a separate
+trusted copy of the Pi packages; never patch the installed service or its
+credentials. Run `node worker/install-budget-hook.mjs <copy>/node_modules/@earendil-works <empty-link-dir>`
+against that copy. Configure the repository's `pi` as a trusted executable
+launcher that `exec`s Node with the copy's `pi-coding-agent/dist/cli.js` and
+passes its arguments unchanged (do not launch the bundled entrypoint). Keep the
+preload and its adjacent `execution-budget.mjs` together in trusted storage.
+The preload checks the prepared sources and the coordinator requires a fresh
+attempt ledger before sending any prompt. A stock or mismatched Pi does not
+have this opt-in capability.
+
+Add the following optional object to a repository in the issue configuration:
+
+```json
+"quota": {
+  "runtime": "/opt/pi-bridge/worker/native-quota-runtime.mjs",
+  "accountSha256": "<64 lowercase hex characters>",
+  "initialSeconds": 900,
+  "maxSeconds": 14400,
+  "maxRetries": 3
+}
+```
+
+The account fingerprint is the SHA-256 of the known Codex account identifier,
+not a token or credential file. The adapter checks the account header before
+every admitted POST. The poller coordinates all of its configured repositories
+with the same fingerprint; unrelated accounts and other providers do not share
+that cooldown. Run a given account under one configured poller, not independent
+coordinators with non-overlapping installation roots. Omitting `quota` leaves
+automatic quota continuation disabled. Only `openai-codex` over the reviewed
+ChatGPT SSE endpoint is supported; other providers use the normal path.
+
+- Confirmed `usage_limit_reached`, explicit `rate_limit_exceeded`, and reviewed
+  HTTP 500/502/503/504/529 or typed SSE `server_error` failures can schedule a
+  continuation. Bare/ambiguous 429, authentication, entitlement, billing,
+  invalid configuration, unsupported endpoints, and untyped network errors do
+  not. No fallback model or provider is selected.
+- After an RPC-settled assistant error and clean shutdown, SQLite atomically
+  stores the wait reason, next eligible time, account/policy binding, attempt
+  count and trusted ledger. Missing or torn sessions are not resumed. The
+  eligible time is the later of a valid `Retry-After`/`retry-after-ms` or
+  structured quota reset and a bounded exponential backoff with jitter.
+  Nothing is sent to check availability. A due continuation is a real,
+  potentially metered attempt, not a throwaway probe.
+- The continuation revalidates the original GitHub event and Git worktree,
+  reopens the same session and sends only the bridge-owned recovery message.
+  The attempt is reserved with the prompt fence; provider retries and
+  WebSocket fallback are disabled. The first resumed provider request is
+  bounded to 30 seconds from adapter startup and 1 MiB of stream data; tools
+  and compaction remain blocked until a complete, metered response. The
+  configured cap (1–8 continuations) is enforced across restarts. An uncertain
+  interruption after leaving the waiting fence requires reconciliation, not
+  another automatic attempt.
+- The existing RPC `get_session_stats` samples cumulative tokens and estimated
+  cost when available. It cannot certify billing, exact request counts or
+  charges on failed requests. The reviewed transport ledger retains admitted
+  requests, observed final usage, cached tokens and estimated cost across
+  resumed segments. A missing usage sample is unknown, not zero spend.
+  `budget:` is still stored intent; it is not an enforced task spending limit.
+  Native tools and the adapter share an OS account; the private ledger is an
+  integration boundary against accidental or external text injection, not a
+  sandbox or a guarantee against malicious local tools.
+
 ## Remaining integration and release gates
 
-1. Implement clarification and quota wake-up transactions. Use verified
-   provider evidence and persistent account backoff, not message text.
+1. Implement clarification wake-up transactions.
 2. Connect publication, report idempotency, review orchestration and scheduled
    cleanup, including private session retention or deletion.
 3. Replace the old CLI and remove the old dispatcher and its obsolete tests/docs

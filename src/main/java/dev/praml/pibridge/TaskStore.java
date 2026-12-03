@@ -95,6 +95,13 @@ public final class TaskStore implements AutoCloseable {
                     """);
             statement.execute("CREATE INDEX IF NOT EXISTS issue_events_task ON issue_events(task,created,comment)");
             statement.execute("""
+                    CREATE TABLE IF NOT EXISTS native_quota(
+                      task TEXT PRIMARY KEY REFERENCES v2_tasks(id), account TEXT NOT NULL, binding TEXT NOT NULL,
+                      reason TEXT NOT NULL, due INTEGER NOT NULL, retries INTEGER NOT NULL, ledger TEXT NOT NULL
+                    )
+                    """);
+            statement.execute("CREATE INDEX IF NOT EXISTS native_quota_account ON native_quota(account,due)");
+            statement.execute("""
                     CREATE TABLE IF NOT EXISTS issue_approval_requests(
                       issue INTEGER PRIMARY KEY, digest TEXT NOT NULL, nonce TEXT NOT NULL, comment INTEGER
                     )
@@ -359,7 +366,35 @@ public final class TaskStore implements AutoCloseable {
         }
     }
 
+    NativeQuota.@Nullable Wait quota(UUID task) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT * FROM native_quota WHERE task=?")) {
+            query.setString(1, task.toString());
+            try (var rs = query.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+                var reason = NativeQuota.Reason.valueOf(rs.getString("reason"));
+                String account = rs.getString("account");
+                String binding = rs.getString("binding");
+                return new NativeQuota.Wait(account, binding, reason, rs.getLong("due"), rs.getInt("retries"), rs.getString("ledger"));
+            }
+        }
+    }
+
+    long quotaUntil(String account) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT max(due) FROM native_quota WHERE account=?")) {
+            query.setString(1, account);
+            try (var rs = query.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : 0;
+            }
+        }
+    }
+
     public Execution advance(Execution current, State next, Checkpoint checkpoint) throws SQLException {
+        return advance(current, next, checkpoint, null);
+    }
+
+    Execution advance(Execution current, State next, Checkpoint checkpoint, NativeQuota.@Nullable Wait quota) throws SQLException {
         if (!allowed(current.task().state(), next)) {
             throw new SQLException("Invalid coordinator transition");
         }
@@ -391,6 +426,14 @@ public final class TaskStore implements AutoCloseable {
                     fence.executeUpdate();
                 }
             }
+            if (quota != null) {
+                writeQuota(id, quota);
+            } else if (next == State.DONE) {
+                try (var delete = connection.prepareStatement("DELETE FROM native_quota WHERE task=?")) {
+                    delete.setString(1, id);
+                    delete.executeUpdate();
+                }
+            }
             connection.commit();
             return execution(current.task().id());
         } catch (SQLException | RuntimeException e) {
@@ -401,13 +444,35 @@ public final class TaskStore implements AutoCloseable {
         }
     }
 
+    private void writeQuota(String id, NativeQuota.Wait wait) throws SQLException {
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO native_quota(task,account,binding,reason,due,retries,ledger) VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(task) DO UPDATE SET account=excluded.account,binding=excluded.binding,
+                  reason=excluded.reason,due=excluded.due,retries=excluded.retries,ledger=excluded.ledger
+                """)) {
+            insert.setString(1, id);
+            insert.setString(2, wait.account());
+            insert.setString(3, wait.binding());
+            insert.setString(4, wait.reason().name());
+            insert.setLong(5, wait.due());
+            insert.setInt(6, wait.retries());
+            insert.setString(7, wait.ledger());
+            insert.executeUpdate();
+        }
+    }
+
     private static boolean allowed(State from, State to) {
         return switch (from) {
             case PENDING -> to == State.PREPARING || to == State.DONE;
             case PREPARING -> to == State.PREPARING || to == State.READY || to == State.DONE;
             case READY, FOLLOW_UP -> to == State.STARTING || to == State.DONE || to == State.RECOVERY_REQUIRED;
-            case STARTING -> List.of(State.STARTING, State.RUNNING, State.INTERRUPTED, State.DONE, State.RECOVERY_REQUIRED).contains(to);
-            case RUNNING -> List.of(State.STARTING, State.DONE, State.FAILED, State.INTERRUPTED, State.RECOVERY_REQUIRED).contains(to);
+            case STARTING -> List
+                    .of(State.STARTING, State.RUNNING, State.INTERRUPTED, State.DONE, State.RECOVERY_REQUIRED, State.WAITING_QUOTA)
+                    .contains(to);
+            case RUNNING -> List
+                    .of(State.STARTING, State.DONE, State.FAILED, State.INTERRUPTED, State.RECOVERY_REQUIRED, State.WAITING_QUOTA)
+                    .contains(to);
+            case WAITING_QUOTA -> List.of(State.STARTING, State.DONE, State.RECOVERY_REQUIRED).contains(to);
             case INTERRUPTED -> to == State.STARTING || to == State.DONE || to == State.RECOVERY_REQUIRED;
             case DONE, FAILED, RECOVERY_REQUIRED -> to == State.DONE;
             default -> false;

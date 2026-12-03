@@ -8,7 +8,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +37,7 @@ class GithubIssueControlTest {
     private Path gh;
     private ObjectNode fixtures;
     private String diagnostic = "";
+    private Instant now = Instant.parse(BASELINE).plusSeconds(10);
 
     @BeforeEach
     void setup() throws Exception {
@@ -57,13 +60,13 @@ class GithubIssueControlTest {
                 file = base / 'fixtures.json'
                 fixtures = json.loads(file.read_text())
                 if method == 'POST':
-                    assert path == '/repos/owner/repo/issues/7/comments'
+                    assert path in ['/repos/owner/repo/issues/7/comments', '/repos/owner/repo/issues/8/comments']
                     comment = 1001 + fixtures.get('__posted', 0)
                     fixtures['__posted'] = comment - 1000
                     body = json.load(sys.stdin)['body']
                     at = '2026-01-01T00:00:02Z'
                     obj = dict(id=comment, body=body, user=dict(id=99, type='User'), created_at=at, updated_at=at,
-                               issue_url='https://api.github.com/repos/owner/repo/issues/7')
+                               issue_url='https://api.github.com' + path.removesuffix('/comments'))
                     fixtures[path].append(obj)
                     ref = f'/repos/owner/repo/issues/comments/{comment}'
                     fixtures[ref] = obj
@@ -93,6 +96,12 @@ class GithubIssueControlTest {
                     return args[args.index(name) + 1]
                 def send(**fields):
                     print(json.dumps(fields), flush=True)
+                directory = pathlib.Path(__file__).parent
+                sidecar = os.environ.get('PI_BRIDGE_NATIVE_LEDGER')
+                ledger = dict(version=1, attempt=os.environ.get('PI_BRIDGE_NATIVE_ATTEMPT'), requests=0,
+                              completed=0, stop=None, providerFailure=None)
+                if sidecar:
+                    pathlib.Path(sidecar).write_text(json.dumps(ledger))
                 resumed = '--session' in args
                 if resumed:
                     file = pathlib.Path(arg('--session'))
@@ -116,13 +125,20 @@ class GithubIssueControlTest {
                     elif kind == 'prompt':
                         if not resumed:
                             file.write_text(json.dumps(dict(type='session', id=sid, cwd=os.getcwd())) + '\\n')
-                        directory = pathlib.Path(__file__).parent
                         exiting = (directory / 'exit-after-prompt').exists()
+                        failure = directory / 'provider-failure'
+                        failed = arg('--provider') == 'openai-codex' and failure.exists()
+                        reason = 'error' if failed else 'stop'
+                        if sidecar and failed:
+                            kind, at = failure.read_text().split(':')
+                            ledger.update(requests=1, completed=1, providerFailure=kind, providerRetryAtMillis=int(at),
+                                          providerAttemptKind='PRIMARY')
+                            pathlib.Path(sidecar).write_text(json.dumps(ledger))
                         with file.open('a') as transcript:
                             user = dict(role='user', content=command['message'])
                             transcript.write(json.dumps(dict(type='message', message=user)) + '\\n')
                             if not exiting:
-                                message = dict(role='assistant', stopReason='stop')
+                                message = dict(role='assistant', stopReason=reason)
                                 transcript.write(json.dumps(dict(type='message', message=message)) + '\\n')
                         with (pathlib.Path(__file__).parent / 'prompts').open('a') as log:
                             record = dict(prompt=command['message'], resumed=resumed, file=str(file), model=arg('--model'))
@@ -131,7 +147,8 @@ class GithubIssueControlTest {
                         send(type='agent_start')
                         if exiting:
                             sys.exit(1)
-                        send(type='message_end', message=dict(role='assistant', stopReason='stop', content=[]))
+                        assistant = dict(role='assistant', stopReason=reason, content=[], errorMessage='usage_limit_reached')
+                        send(type='message_end', message=assistant)
                         send(type='agent_settled', aborted=False)
                     else:
                         raise AssertionError(kind)
@@ -452,6 +469,147 @@ class GithubIssueControlTest {
         assertTrue(prompts().isEmpty());
     }
 
+    @Test
+    void quotaWaitSurvivesReopenAndKeepsUnrelatedProviderRunning() throws Exception {
+        configureQuota();
+        long first = request();
+        reactions(first, 43, 4);
+        var due = now.plusSeconds(150);
+        Files.writeString(temp.resolve("provider-failure"), "QUOTA_EXHAUSTED:" + due.toEpochMilli());
+        assertEquals(0, poll(), diagnostic);
+        var wait = quota();
+        assertEquals(NativeQuota.Reason.QUOTA_EXHAUSTED, wait.reason());
+        assertEquals(due.toEpochMilli(), wait.due());
+        assertEquals(TaskStore.State.WAITING_QUOTA, task(7).state());
+        assertEquals(1, prompts().size());
+
+        var listed = (tools.jackson.databind.node.ArrayNode) fixtures.path(REPO + "/issues");
+        listed.addObject().put("number", 8);
+        var other = fixtures.putObject(REPO + "/issues/8");
+        other.put("id", 800).put("number", 8).put("state", "open").put("body", "Same account task.");
+        other.put("title", "Independent").put("created_at", time(1)).putObject("user").put("id", 42).put("type", "User");
+        fixtures.putArray(REPO + "/issues/8/comments");
+        assertEquals(0, poll(), diagnostic);
+        reactions(1002, 43, 4);
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(1, prompts().size()); // The same account is gated before launch.
+        ((ObjectNode) fixtures.path(REPO + "/issues/8")).put("body", "model: other\nIndependent task.");
+        assertEquals(0, poll(), diagnostic);
+        reactions(1003, 43, 4);
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(TaskStore.State.DONE, task(8).state());
+        assertEquals(2, prompts().size());
+
+        now = due.minusMillis(1);
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(2, prompts().size());
+        now = due;
+        Files.delete(temp.resolve("provider-failure"));
+        assertEquals(0, poll(), diagnostic);
+        var runs = prompts();
+        assertEquals(3, runs.size());
+        var resumed = runs.getLast();
+        assertEquals(runs.getFirst().path("file"), resumed.path("file"));
+        assertEquals(runs.getFirst().path("model"), resumed.path("model"));
+        assertTrue(resumed.path("resumed").booleanValue());
+        assertTrue(resumed.path("prompt").stringValue().contains("Continue the existing task"));
+        assertFalse(resumed.path("prompt").stringValue().contains("Implement a synthetic change."));
+        assertEquals(TaskStore.State.DONE, task(7).state());
+    }
+
+    @Test
+    void rateLimitBackoffGrowsAndStopsAtTheConfiguredAttemptCap() throws Exception {
+        configureQuota();
+        reactions(request(), 43, 4);
+        Files.writeString(temp.resolve("provider-failure"), "RATE_LIMITED:0");
+        assertEquals(0, poll(), diagnostic);
+        var first = quota();
+        assertEquals(0, first.retries());
+        assertEquals(now.plusMillis(18_750).toEpochMilli(), first.due());
+        now = Instant.ofEpochMilli(first.due());
+        assertEquals(0, poll(), diagnostic);
+        var second = quota();
+        assertEquals(1, second.retries());
+        assertEquals(now.plusMillis(37_500).toEpochMilli(), second.due());
+        now = Instant.ofEpochMilli(second.due());
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(2, quota().retries());
+        assertEquals(TaskStore.State.FAILED, task(7).state());
+        now = now.plusSeconds(3600);
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(3, prompts().size());
+    }
+
+    @Test
+    void assistantTextAndPermanentProviderFailureNeverScheduleRetries() throws Exception {
+        configureQuota();
+        reactions(request(), 43, 4);
+        Files.writeString(temp.resolve("provider-failure"), "AUTH_OR_ENTITLEMENT:0");
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(TaskStore.State.FAILED, task(7).state());
+        try (var store = new TaskStore(root.resolve("tasks.sqlite"))) {
+            assertEquals(0, store.quotaUntil("a".repeat(64)));
+        }
+        now = now.plusSeconds(3600);
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(1, prompts().size());
+    }
+
+    @Test
+    void revokedApprovalAtDueTimeDoesNotLaunchAQuotaContinuation() throws Exception {
+        configureQuota();
+        long request = request();
+        reactions(request, 43, 4);
+        Files.writeString(temp.resolve("provider-failure"), "TEMPORARY_PROVIDER:0");
+        assertEquals(0, poll(), diagnostic);
+        now = Instant.ofEpochMilli(quota().due());
+        fixtures.putArray(commentPath(request) + "/reactions");
+        assertEquals(0, poll(), diagnostic);
+        assertTrue(diagnostic.contains("approval changed"), diagnostic);
+        assertEquals(TaskStore.State.WAITING_QUOTA, task(7).state());
+        assertEquals(1, prompts().size());
+    }
+
+    @Test
+    void changedAccountPolicyDoesNotSpendAQueuedContinuation() throws Exception {
+        configureQuota();
+        reactions(request(), 43, 4);
+        Files.writeString(temp.resolve("provider-failure"), "QUOTA_EXHAUSTED:0");
+        assertEquals(0, poll(), diagnostic);
+        now = Instant.ofEpochMilli(quota().due());
+        var json = (ObjectNode) PiRpc.JSON.readTree(Files.readString(config));
+        var changed = (ObjectNode) json.path("repositories").path(0).path("quota");
+        changed.put("accountSha256", "b".repeat(64));
+        Files.writeString(config, json.toString());
+        assertEquals(0, poll(), diagnostic);
+        assertTrue(diagnostic.contains("account or policy changed"), diagnostic);
+        assertEquals(0, quota().retries());
+        assertEquals(1, prompts().size());
+    }
+
+    private void configureQuota() throws IOException {
+        var runtime = Files.writeString(temp.resolve("synthetic-preload.mjs"), "// verified by the fake Pi process only\n");
+        var json = (ObjectNode) PiRpc.JSON.readTree(Files.readString(config));
+        var entry = (ObjectNode) json.path("repositories").path(0);
+        ((ObjectNode) entry.path("models").path("normal")).put("provider", "openai-codex");
+        var quota = entry.putObject("quota").put("runtime", runtime.toString()).put("accountSha256", "a".repeat(64));
+        quota.put("initialSeconds", 15).put("maxSeconds", 60).put("maxRetries", 2);
+        Files.writeString(config, json.toString());
+    }
+
+    private TaskStore.Task task(int issue) throws Exception {
+        try (var store = new TaskStore(root.resolve("tasks.sqlite"))) {
+            return store.find("owner/repo", issue).orElseThrow();
+        }
+    }
+
+    private NativeQuota.Wait quota() throws Exception {
+        try (var store = new TaskStore(root.resolve("tasks.sqlite"))) {
+            var task = store.find("owner/repo", 7).orElseThrow();
+            return java.util.Objects.requireNonNull(store.quota(task.id()));
+        }
+    }
+
     private void acceptInitial() throws Exception {
         reactions(request(), 43, 4);
         assertEquals(0, poll(), diagnostic);
@@ -468,7 +626,9 @@ class GithubIssueControlTest {
         try (var err = new PrintStream(error, true, StandardCharsets.UTF_8)) {
             var args = new ArrayList<>(List.of("issues"));
             args.addAll(List.of(arguments));
-            result = IssueControlCli.run(args.toArray(String[]::new), Map.of("PI_BRIDGE_GH", gh.toString()), err);
+            var clock = Clock.fixed(now, ZoneOffset.UTC);
+            var env = Map.of("PI_BRIDGE_GH", gh.toString());
+            result = IssueControlCli.run(args.toArray(String[]::new), env, err, clock, () -> 0.5);
         }
         fixtures = (ObjectNode) PiRpc.JSON.readTree(Files.readString(temp.resolve("fixtures.json")));
         diagnostic = error.toString(StandardCharsets.UTF_8);

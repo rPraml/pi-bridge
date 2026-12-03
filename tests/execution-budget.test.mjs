@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { ExecutionBudget, readPreviousBudget } from '../worker/execution-budget.mjs';
 import { workspaceFingerprint } from '../worker/budget-runtime.mjs';
+import { NativeQuotaBudget } from '../worker/native-quota-runtime.mjs';
 
 const sample = {input: 120, output: 30, cacheRead: 1500, cacheWrite: 10, cost: {total: 0.003}};
 const model = {provider: 'fixture', id: 'test'};
@@ -44,6 +45,36 @@ function fixture(overrides = {}, previous, accountHash) {
     return {budget, send, stop, saved: () => saved, sends: () => sends,
         time: t => { now = t; }, tree: t => { tree = t; }};
 }
+
+function nativeFailure(status, error, headers = new Headers(), streamError = false) {
+    let saved;
+    const quota = new NativeQuotaBudget(defaults, {clock: () => 0, wallClock: () => epoch, persist: value => { saved = value; }});
+    const ticket = quota.begin(undefined, false);
+    quota.reserve(ticket, undefined, model, {}, {messages: []});
+    quota.recordProviderFailure(ticket, status, error, headers, streamError);
+    quota.finish(ticket, null, false, {success: false});
+    return {quota, ledger: saved};
+}
+
+test('native quota classifies typed failures and uses the latest supported reset evidence', () => {
+    const headers = new Headers({'retry-after': '90', 'retry-after-ms': '120000'});
+    const {quota, ledger} = nativeFailure(429, {code: 'usage_limit_reached', resets_at: epoch / 1000 + 300}, headers);
+    assert.equal(ledger.providerFailure, 'QUOTA_EXHAUSTED');
+    assert.equal(ledger.providerRetryAtMillis, epoch + 300_000);
+    assert.equal(quota.allowsLocalWork(), false);
+    assert.throws(() => quota.begin(undefined, false));
+    assert.equal(nativeFailure(429, {type: 'rate_limit_exceeded'}, headers).ledger.providerFailure, 'RATE_LIMITED');
+    assert.equal(nativeFailure(503, {}).ledger.providerFailure, 'TEMPORARY_PROVIDER');
+    assert.equal(nativeFailure(200, {code: 'server_error'}, new Headers(), true).ledger.providerFailure, 'TEMPORARY_PROVIDER');
+});
+
+test('native quota never treats ambiguous or permanent errors as temporary', () => {
+    assert.equal(nativeFailure(429, {message: 'usage_limit_reached'}).ledger.providerFailure, 'AMBIGUOUS_RATE_LIMIT');
+    assert.equal(nativeFailure(429, {code: 'insufficient_quota'}).ledger.providerFailure, 'AMBIGUOUS_RATE_LIMIT');
+    assert.equal(nativeFailure(401, {code: 'usage_limit_reached'}).ledger.providerFailure, 'AUTH_OR_ENTITLEMENT');
+    assert.equal(nativeFailure(402, {}).ledger.providerFailure, 'BILLING_CONFIGURATION');
+    assert.equal(nativeFailure(503, {code: 'invalid_request_error'}).ledger.providerFailure, 'PROVIDER_ERROR');
+});
 
 function batch(i, {command = 'mvn verify', error = false, output = 'synthetic', tools = 1} = {}) {
     const calls = Array.from({length: tools}, (_, n) => ({type: 'toolCall', id: `${i}-${n}`, name: 'bash', arguments: {command}}));

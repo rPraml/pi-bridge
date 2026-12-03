@@ -30,7 +30,7 @@ record IssueControlConfig(Duration interval, List<Repository> repositories) {
     }
 
     record Repository(Path root, TaskCoordinator.Config coordinator, Set<Long> users, Map<String, Model> models, String defaultModel,
-                      IssueAssignment.Options defaults) {
+                      IssueAssignment.Options defaults, NativeQuota.@Nullable Policy quota) {
         IssueAssignment.Options select(IssueOptions supplied, IssueAssignment.@Nullable Options previous) {
             var fallback = previous == null ? defaults : previous;
             String level = supplied.thinking() == null ? fallback.profile().thinking() : supplied.thinking();
@@ -117,7 +117,7 @@ record IssueControlConfig(Duration interval, List<Repository> repositories) {
     }
 
     private static Repository repository(JsonNode node) throws IOException {
-        keys(node, "root", "clone", "repository", "repositoryId", "baseBranch", "pi", "agentDir", "users", "models", "defaults");
+        keys(node, "root", "clone", "repository", "repositoryId", "baseBranch", "pi", "agentDir", "users", "models", "defaults", "quota");
         var models = new HashMap<String, Model>();
         var catalog = node.path("models");
         if (!catalog.isObject() || catalog.isEmpty() || catalog.size() > 32) {
@@ -164,7 +164,31 @@ record IssueControlConfig(Duration interval, List<Repository> repositories) {
         String branch = required(node, "baseBranch");
         var coordinator = new TaskCoordinator.Config(clone, slug, id(node.path("repositoryId")), branch, pi, agent, profile);
         var options = new IssueAssignment.Options(profile, review.booleanValue(), cap);
-        return new Repository(canonical(node, "root"), coordinator, users, Map.copyOf(models), alias, options);
+        var quota = node.has("quota") ? quota(node.path("quota")) : null;
+        return new Repository(canonical(node, "root"), coordinator, users, Map.copyOf(models), alias, options, quota);
+    }
+
+    private static NativeQuota.Policy quota(JsonNode node) throws IOException {
+        keys(node, "runtime", "accountSha256", "initialSeconds", "maxSeconds", "maxRetries");
+        Path runtime = canonical(node, "runtime");
+        if (!Files.isRegularFile(runtime) || !runtime.getFileName().toString().endsWith(".mjs")) {
+            throw new IllegalArgumentException("Expected a trusted native quota preload file");
+        }
+        int initial = integer(node, "initialSeconds", 900);
+        int maximum = integer(node, "maxSeconds", 14400);
+        int retries = integer(node, "maxRetries", 3);
+        return new NativeQuota.Policy(runtime, required(node, "accountSha256"), initial, maximum, retries);
+    }
+
+    private static int integer(JsonNode node, String key, int fallback) {
+        if (!node.has(key)) {
+            return fallback;
+        }
+        var value = node.path(key);
+        if (!value.isIntegralNumber() || !value.canConvertToInt()) {
+            throw new IllegalArgumentException("Expected an integer for " + key);
+        }
+        return value.intValue();
     }
 
     private static Set<Long> users(JsonNode values) {

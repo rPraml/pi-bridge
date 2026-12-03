@@ -14,11 +14,13 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.SQLException;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.DoubleSupplier;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.JsonNode;
 
@@ -61,7 +63,10 @@ final class TaskCoordinator implements AutoCloseable {
         void verify() throws IOException, InterruptedException;
     }
 
-    private record IssueRun(IssueAssignment event, Authorization authorization) {
+    private record IssueRun(IssueAssignment event, Authorization authorization, NativeQuota.@Nullable Policy policy) {
+    }
+
+    private record QuotaRun(NativeQuota.Policy policy, String binding, NativeQuota.@Nullable Wait previous) {
     }
 
     private static final class PromptAuthorizationFailure extends IOException {
@@ -81,8 +86,18 @@ final class TaskCoordinator implements AutoCloseable {
     private final Config config;
     private final PullRequests remote;
     private final String boot;
+    private final Clock clock;
+    private final DoubleSupplier jitter;
 
     static TaskCoordinator open(Path root, Config config, PullRequests remote) throws IOException, SQLException {
+        return open(root, config, remote, Clock.systemUTC(), Math::random);
+    }
+
+    static TaskCoordinator open(Path root,
+            Config config,
+            PullRequests remote,
+            Clock clock,
+            DoubleSupplier jitter) throws IOException, SQLException {
         var privateMode = PosixFilePermissions.fromString("rwx------");
         boolean canonical = root.isAbsolute() && root.equals(root.toRealPath());
         if (!canonical || !Files.isDirectory(root) || !Files.getPosixFilePermissions(root).equals(privateMode)) {
@@ -102,7 +117,7 @@ final class TaskCoordinator implements AutoCloseable {
                     throw new IOException("Another v2 coordinator owns this installation");
                 }
                 // Never replace/unlink the lock inode, even after shutdown or a failed startup.
-                return new TaskCoordinator(root, config, remote, lock);
+                return new TaskCoordinator(root, config, remote, lock, clock, jitter);
             } catch (IOException | SQLException | RuntimeException e) {
                 lock.close();
                 throw e;
@@ -116,7 +131,14 @@ final class TaskCoordinator implements AutoCloseable {
         }
     }
 
-    private TaskCoordinator(Path root, Config config, PullRequests remote, FileChannel lock) throws IOException, SQLException {
+    private TaskCoordinator(Path root,
+            Config config,
+            PullRequests remote,
+            FileChannel lock,
+            Clock clock,
+            DoubleSupplier jitter) throws IOException, SQLException {
+        this.clock = clock;
+        this.jitter = jitter;
         this.root = root;
         this.lock = lock;
         this.config = config;
@@ -152,8 +174,9 @@ final class TaskCoordinator implements AutoCloseable {
     TaskStore.Task runIssue(int issue,
             IssueAssignment event,
             Authorization authorization,
-            boolean confirmedStopped) throws IOException, SQLException, InterruptedException, RpcFailure {
-        return run(issue, null, confirmedStopped, new IssueRun(event, authorization));
+            boolean confirmedStopped,
+            NativeQuota.@Nullable Policy policy) throws IOException, SQLException, InterruptedException, RpcFailure {
+        return run(issue, null, confirmedStopped, new IssueRun(event, authorization, policy));
     }
 
     TaskStore.Task run(int issue,
@@ -188,7 +211,7 @@ final class TaskCoordinator implements AutoCloseable {
         if (state == State.CLOSED || state == State.CLEANUP_PENDING || (state == State.DONE && task.prNumber() != null)) {
             return task; // Cleanup/review are not coordinator responsibilities.
         }
-        if (List.of(State.WAITING_BUDGET, State.WAITING_QUOTA, State.WAITING_INPUT, State.REVIEWING).contains(state)) {
+        if (List.of(State.WAITING_BUDGET, State.WAITING_INPUT, State.REVIEWING).contains(state)) {
             throw new IOException("Task state belongs to another workflow");
         }
         if (state == State.PREPARING || state == State.STARTING || state == State.RUNNING) {
@@ -200,6 +223,30 @@ final class TaskCoordinator implements AutoCloseable {
         }
         if (state == State.DONE || state == State.FAILED || state == State.RECOVERY_REQUIRED) {
             return task;
+        }
+        var profile = event == null ? config.profile() : event.options().profile();
+        var policy = issueRun == null ? null : issueRun.policy();
+        if (policy != null && !policy.supports(profile)) {
+            policy = null;
+        }
+        var previous = store.quota(task.id());
+        boolean quotaResume = state == State.WAITING_QUOTA;
+        if (quotaResume && (policy == null || previous == null)) {
+            throw new IOException("Native quota checkpoint requires its original policy");
+        }
+        var quota = policy == null ? null : new QuotaRun(policy, policy.binding(), previous);
+        if (previous != null) {
+            if (!quotaResume) {
+                // A crash after leaving the waiting fence is not a new quota rejection.
+                var checkpoint = new Checkpoint(execution.base(), null, 0, execution.continuations(), task.sessionPath(), null);
+                return store.advance(execution, State.RECOVERY_REQUIRED, checkpoint).task();
+            }
+            if (quota == null || !quota.binding().equals(previous.binding()) || !policyMatches(quota, previous)) {
+                throw new IOException("Native quota account or policy changed");
+            }
+            if (clock.millis() < previous.due()) {
+                return task;
+            }
         }
         if (store.hasOtherUnsettled(task.id())) {
             throw new IOException("Reconcile the other interrupted task before launching Pi");
@@ -218,7 +265,8 @@ final class TaskCoordinator implements AutoCloseable {
                 execution = advance(execution, State.PREPARING, base, boot, 0, 0, null, null);
                 worktrees.prepare(issue, base);
             }
-            case READY, FOLLOW_UP, STARTING, RUNNING, INTERRUPTED -> worktrees.verifyRecoveryBase(issue, requiredBase(execution));
+            case READY, FOLLOW_UP, STARTING, RUNNING, INTERRUPTED, WAITING_QUOTA ->
+                    worktrees.verifyRecoveryBase(issue, requiredBase(execution));
             default -> throw new IOException("Task state belongs to another workflow");
         }
         if (state == State.PENDING || state == State.PREPARING) {
@@ -234,10 +282,10 @@ final class TaskCoordinator implements AutoCloseable {
         }
         Path resume = task.sessionPath() == null ? null : Path.of(task.sessionPath());
         boolean newFollowUp = event != null && event.followUp() && !event.fenced();
-        if (newFollowUp && resume == null) {
-            throw new IOException("Follow-up has no recorded Pi session");
+        if ((newFollowUp || quotaResume) && resume == null) {
+            throw new IOException("No recorded Pi session for continuation");
         }
-        if (resume != null && !continuable(execution, resume, issue, newFollowUp)) {
+        if (resume != null && !continuable(execution, resume, issue, newFollowUp, quotaResume)) {
             var evidence = new Checkpoint(execution.base(), null, 0, execution.continuations(), task.sessionPath(), null);
             var blocked = store.advance(execution, State.RECOVERY_REQUIRED, evidence);
             return blocked.task();
@@ -248,24 +296,30 @@ final class TaskCoordinator implements AutoCloseable {
         if (issueRun != null) {
             issueRun.authorization().verify();
         }
-        var profile = event == null ? config.profile() : event.options().profile();
         String assignment = event == null ? execution.prompt() : event.prompt();
         String prompt = resume == null ? assignment : RECOVERY;
         if (newFollowUp && event != null) {
             prompt = event.prompt();
         }
         boolean reuseSlot = state == State.STARTING || state == State.INTERRUPTED;
-        boolean recovery = resume != null && !newFollowUp;
+        boolean recovery = resume != null && !newFollowUp && !quotaResume;
         var authorization = issueRun == null ? null : issueRun.authorization();
-        return execute(issue, execution, resume, reuseSlot, profile, prompt, recovery, authorization);
+        return execute(issue, execution, resume, reuseSlot, profile, prompt, recovery, authorization, quota);
     }
 
-    private boolean continuable(Execution execution, Path session, int issue, boolean followUp) throws IOException {
-        if (execution.continuations() != 0 || !Files.exists(session, LinkOption.NOFOLLOW_LINKS)) {
+    private static boolean policyMatches(QuotaRun quota, NativeQuota.Wait previous) {
+        return quota.policy().account().equals(previous.account()) && previous.retries() < quota.policy().maxRetries();
+    }
+
+    private boolean continuable(Execution execution, Path session, int issue, boolean followUp, boolean quota) throws IOException {
+        if ((!quota && execution.continuations() != 0) || !Files.exists(session, LinkOption.NOFOLLOW_LINKS)) {
             return false;
         }
         Path checkout = worktrees.path(issue);
         var id = execution.task().id();
+        if (quota) {
+            return runner.hasProviderFailureTurn(checkout, id, session);
+        }
         return followUp ? runner.hasCompletedTurn(checkout, id, session) : runner.canContinue(checkout, id, session);
     }
 
@@ -276,29 +330,48 @@ final class TaskCoordinator implements AutoCloseable {
             NativePiRunner.Profile profile,
             String prompt,
             boolean recovery,
-            @Nullable Authorization authorization) throws SQLException, IOException, InterruptedException, RpcFailure {
+            @Nullable Authorization authorization,
+            @Nullable QuotaRun quota) throws SQLException, IOException, InterruptedException, RpcFailure {
         checkShutdown();
         var task = execution.task();
         String base = requiredBase(execution);
         int count = execution.continuations();
         var starting = advance(execution, State.STARTING, base, boot, 0, count, task.sessionPath(), null);
-        try {
+        var previous = quota == null ? null : quota.previous();
+        var reservation = previous == null ? null : previous.reserve();
+        try (var attempt = quota == null ? null : new NativeQuota.Attempt(root, quota.policy(), previous)) {
             int nextCount = count + (recovery ? 1 : 0);
             NativePiRunner.PromptFence fence = (session, pid) -> {
                 verifyAtFence(authorization);
                 try {
-                    advance(starting, State.RUNNING, base, boot, pid, nextCount, session.toString(), null);
+                    var checkpoint = new Checkpoint(base, boot, pid, nextCount, session.toString(), null);
+                    store.advance(starting, State.RUNNING, checkpoint, reservation);
                 } catch (SQLException e) {
                     throw new IOException("Could not durably fence the Pi prompt", e);
                 }
             };
             Path checkout = worktrees.path(issue);
             var mode = NativePiRunner.Mode.CODING;
-            var result = runner.run(checkout, task.id(), resume, profile, mode, LOCAL_ONLY + prompt, reuseEmptySlot, fence);
+            var result = runner.run(checkout, task.id(), resume, profile, mode, LOCAL_ONLY + prompt, reuseEmptySlot, fence, attempt);
             // NativePiRunner returns only after RPC shutdown and observed process cleanup.
             var current = store.execution(task.id());
             State next = result.outcome() == NativePiRunner.Outcome.COMPLETED ? State.DONE : State.FAILED;
-            return advance(current, next, base, null, 0, current.continuations(), current.task().sessionPath(), null).task();
+            var checkpoint = new Checkpoint(base, null, 0, current.continuations(), current.task().sessionPath(), null);
+            if (attempt != null && quota != null && result.settledError()) {
+                var signal = attempt.signal();
+                if (signal != null) {
+                    int retries = reservation == null ? 0 : reservation.retries();
+                    var wait = NativeQuota.schedule(quota.policy(), quota.binding(), signal, retries, clock, jitter);
+                    Path session = result.session();
+                    if (retries < quota
+                            .policy()
+                            .maxRetries() && session != null && runner.hasProviderFailureTurn(checkout, task.id(), session)) {
+                        next = State.WAITING_QUOTA;
+                    }
+                    return store.advance(current, next, checkpoint, wait).task();
+                }
+            }
+            return store.advance(current, next, checkpoint).task();
         } catch (RpcFailure e) {
             if (e.kind == RpcFailure.Kind.CANCELLED && e.getSuppressed().length == 0) {
                 markInterrupted(task.id(), base);
@@ -307,7 +380,12 @@ final class TaskCoordinator implements AutoCloseable {
         } catch (PromptAuthorizationFailure e) {
             if (e.getSuppressed().length == 0) {
                 // The prompt was never sent and PiRpc confirmed cleanup of the observed tree.
-                markInterrupted(task.id(), base);
+                if (previous == null) {
+                    markInterrupted(task.id(), base);
+                } else {
+                    var checkpoint = new Checkpoint(base, null, 0, count, task.sessionPath(), null);
+                    store.advance(starting, State.WAITING_QUOTA, checkpoint);
+                }
             }
             throw e;
         }

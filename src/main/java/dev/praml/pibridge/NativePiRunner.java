@@ -47,7 +47,7 @@ final class NativePiRunner {
     /**
      * Usage is cumulative for the session, not a per-attempt delta or billing cap.
      */
-    record Result(Outcome outcome, @Nullable Path session, List<String> text, @Nullable ObjectNode usage) {
+    record Result(Outcome outcome, @Nullable Path session, List<String> text, @Nullable ObjectNode usage, boolean settledError) {
     }
 
     @FunctionalInterface
@@ -99,6 +99,18 @@ final class NativePiRunner {
             String prompt,
             boolean reuseEmptySlot,
             PromptFence fence) throws IOException, RpcFailure {
+        return run(worktree, sessionId, resume, profile, mode, prompt, reuseEmptySlot, fence, null);
+    }
+
+    Result run(Path worktree,
+            UUID sessionId,
+            @Nullable Path resume,
+            Profile profile,
+            Mode mode,
+            String prompt,
+            boolean reuseEmptySlot,
+            PromptFence fence,
+            NativeQuota.@Nullable Attempt attempt) throws IOException, RpcFailure {
         if (Thread.currentThread().isInterrupted()) {
             throw new RpcFailure(CANCELLED);
         }
@@ -132,12 +144,18 @@ final class NativePiRunner {
         argv.addAll(resume == null ? List.of("--session-id", sessionId.toString()) : List.of("--session", resume.toString()));
         var builder = new ProcessBuilder(argv).directory(work.toFile());
         builder.environment().put("PI_CODING_AGENT_DIR", agentDir.toString());
+        if (attempt != null) {
+            attempt.configure(builder.environment());
+        }
         try (var rpc = new PiRpc(builder, timeout)) {
             Path file = checkState(rpc.await(rpc.request(PiRpc.Command.STATE, null)), slot, sessionId, resume, profile);
             if (resume == null && Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
                 throw new IOException("Fresh Pi session path already exists");
             }
             rpc.await(rpc.request(PiRpc.Command.DISABLE_RETRY, null));
+            if (attempt != null) {
+                attempt.ready();
+            }
             fence.persist(file, rpc.pid());
             if (Thread.currentThread().isInterrupted()) {
                 throw new RpcFailure(CANCELLED);
@@ -168,12 +186,17 @@ final class NativePiRunner {
                     }
                 }
             }
-            return new Result(outcome, persisted, List.copyOf(text), usage);
+            boolean settledError = !settled.aborted() && assistant != null && "error".equals(assistant.path("stopReason").stringValue(""));
+            return new Result(outcome, persisted, List.copyOf(text), usage, settledError);
         }
     }
 
     boolean canContinue(Path work, UUID id, Path file) throws IOException {
         return List.of("user", "toolResult", "assistant:toolUse", "assistant:aborted").contains(sessionTail(work, id, file));
+    }
+
+    boolean hasProviderFailureTurn(Path work, UUID id, Path file) throws IOException {
+        return "assistant:error".equals(sessionTail(work, id, file));
     }
 
     boolean hasCompletedTurn(Path work, UUID id, Path file) throws IOException {

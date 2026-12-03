@@ -26,13 +26,24 @@ final class GithubIssueControl {
     private final IssueControlConfig.Repository config;
     private final TaskCoordinator coordinator;
     private final PrintStream diagnostics;
+    private final QuotaGate quotaGate;
     private boolean requestPublished;
 
-    GithubIssueControl(GithubApi api, IssueControlConfig.Repository config, TaskCoordinator coordinator, PrintStream diagnostics) {
+    @FunctionalInterface
+    interface QuotaGate {
+        boolean cooling(String account) throws SQLException;
+    }
+
+    GithubIssueControl(GithubApi api,
+            IssueControlConfig.Repository config,
+            TaskCoordinator coordinator,
+            PrintStream diagnostics,
+            QuotaGate quotaGate) {
         this.api = api;
         this.config = config;
         this.coordinator = coordinator;
         this.diagnostics = diagnostics;
+        this.quotaGate = quotaGate;
     }
 
     private record Scope(String repo, long observer, Instant since) {
@@ -88,6 +99,25 @@ final class GithubIssueControl {
         var previous = task == null ? null : coordinator.store().latestIssueEvent(task.id()).orElse(null);
         if (task != null && previous != null && pending(task.state())) {
             var state = task.state();
+            if (state == State.WAITING_QUOTA && config.quota() == null) {
+                return false; // Opt-out never resumes a stored checkpoint.
+            }
+            if (cooling(previous)) {
+                return false;
+            }
+            if (state == State.WAITING_QUOTA) {
+                try {
+                    run(scope, issue, previous, false);
+                } catch (IOException e) {
+                    var current = coordinator.store().get(task.id()).orElseThrow();
+                    if (current.state() != State.WAITING_QUOTA) {
+                        throw e; // Never hide uncertainty after launch.
+                    }
+                    diagnostics.printf("pi-bridge: quota continuation for issue #%d deferred: %s%n", issue, e.getMessage());
+                    return false;
+                }
+                return true;
+            }
             boolean stopped = List.of(State.PENDING, State.READY, State.INTERRUPTED, State.FOLLOW_UP).contains(state);
             if (!previous.fenced() && stopped) {
                 var thread = api.get(scope.issue(issue));
@@ -97,6 +127,9 @@ final class GithubIssueControl {
                 var refreshed = previous.followUp() ? currentFollowUp(scope, issue, thread, previous) : initial(scope, issue, thread);
                 if (refreshed == null) {
                     return requestPublished;
+                }
+                if (cooling(refreshed)) {
+                    return false;
                 }
                 verify(scope, issue, refreshed);
                 if (!previous.equals(refreshed)) {
@@ -117,7 +150,7 @@ final class GithubIssueControl {
         }
         if (previous == null) {
             var event = initial(scope, issue, thread);
-            if (event != null) {
+            if (event != null && !cooling(event)) {
                 verify(scope, issue, event);
                 if (coordinator.stage(issue, event)) {
                     run(scope, issue, event, false);
@@ -145,7 +178,7 @@ final class GithubIssueControl {
                 diagnostics.printf("pi-bridge: %s#%d comment %d: %s%n", slug, issue, candidate.id(), e.getMessage());
                 continue;
             }
-            if (event != null) {
+            if (event != null && !cooling(event)) {
                 verify(scope, issue, event);
                 if (coordinator.stage(issue, event)) {
                     run(scope, issue, event, false);
@@ -158,7 +191,7 @@ final class GithubIssueControl {
 
     private static boolean pending(State state) {
         return switch (state) {
-            case PENDING, PREPARING, READY, FOLLOW_UP, STARTING, RUNNING, INTERRUPTED -> true;
+            case PENDING, PREPARING, READY, FOLLOW_UP, STARTING, RUNNING, INTERRUPTED, WAITING_QUOTA -> true;
             default -> false;
         };
     }
@@ -261,7 +294,14 @@ final class GithubIssueControl {
             int issue,
             IssueAssignment event,
             boolean confirm) throws IOException, InterruptedException, SQLException, RpcFailure {
-        coordinator.runIssue(issue, event, () -> verify(scope, issue, event), confirm);
+        if (!cooling(event)) {
+            coordinator.runIssue(issue, event, () -> verify(scope, issue, event), confirm, config.quota());
+        }
+    }
+
+    private boolean cooling(IssueAssignment event) throws SQLException {
+        var policy = config.quota();
+        return policy != null && policy.supports(event.options().profile()) && quotaGate.cooling(policy.account());
     }
 
     private void verify(Scope scope, int issue, IssueAssignment recorded) throws IOException, InterruptedException {
