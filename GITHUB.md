@@ -58,23 +58,17 @@ bridge github preview "$config" "$queue" owner-a/example 42
 
 ```
 
-- Only open issues and open PRs are in scope. This includes conversation comments on either and inline PR review comments (`/pulls/.../comments`). Only approved comments supply instructions, optionally adopting an [exact issue body](#pinning-issue-requirements). PR bodies, other comments and review summaries are not instruction sources. Text is sent as JSON data with source IDs; text can still inject instructions into a model. The bridge doesn't write assistant messages, build logs, or raw errors to GitHub. A published commit contains model-generated changes, not a sanitized report.
+- Only open issues and open PRs are in scope. This includes conversation comments on either and inline PR review comments (`/pulls/.../comments`). Only approved comments supply instructions. Issue and PR bodies, other comments and review summaries are not instruction sources in this older dispatcher. Text is sent as JSON data with source IDs; text can still inject instructions into a model. The bridge doesn't write assistant messages, build logs, or raw errors to GitHub. A published commit contains model-generated changes, not a sanitized report.
 - An apparently unedited comment by an authorized human author is implicitly approved. For all other comments, including edits that REST cannot attribute to the original author, a qualifying `+1` must be from a currently authorized human and strictly later than `updated_at`. A same-second reaction does not count. The first successful poll for a repository records GitHub's HTTP `Date` and collects nothing; only new revisions or fresh approvals strictly after that cutoff can qualify later. For example, an old comment may qualify if reviewed and reacted to after the baseline. This also applies after restarting; don't delete the DB to fix a problem.
 - The poller re-scans (within bounds) rather than trusting a high-water cursor that would hide deleted approvals or new reactions on old comments. It persists the baseline, observed approved text and hash, evidence (actor, reaction and timestamp), dedup ledger, and each thread's deadline. A newly approved revision resets the deadline; extra reactions on that revision don't. One batch contains only eligible revisions, oldest revision first, with stable tie-breaking. Preview fetches current comments, reactions and authorization and removes no-longer-approved revisions. Dispatch revalidates again and refuses a stale or mismatched digest. An inaccessible or malformed response never authorizes a batch. Preview can discover new approvals and restart the debounce. Concurrent poll/preview may hold the GitHub lock for a bounded scan or return a busy error; retry later. The poller can collect new revisions while a supervised task runs.
 - Dispatch requires a matching digest and a due deadline; consumption and the shared queue claim are atomic. Normal workers cannot claim GitHub tasks, and local `retry` cannot copy one to the local backlog. Consumed revisions never replay, including after cancellation, failed tests or an uncertain launch.
 - The poller posts best-effort `eyes` on observed approval, `rocket` on a GitHub queue claim, and `hooray` or `confused` on settlement (the last three apply to tasks already handed off, not previews). These are historical hints; they can lag, remain after edits, or be absent. Status writes are idempotent and do not approve anything. The queue is authoritative. The bridge logs diagnostics without remote response bodies, credentials or prompt text; preview and local task results explicitly expose untrusted text, so keep them private.
 
-### Pinning issue requirements
+### Issue-body assignments
 
-Put the complete implementation request in an approved comment, or reference the body of the **same issue** by starting an approved comment with a line of the form `Issue-body-sha256: <64 lowercase hex characters>`. The rest of the comment may include implementation directions. This works for both supervised and automatic runs; it does not apply to PR bodies. A bare approval, issue number, or “implement the issue” does not adopt a body. Creating or editing the issue does not approve any work.
-
-For example, fetch the body and print its exact UTF-8 SHA-256 without normalizing newlines or adding a trailing newline:
-
-```sh
-gh api repos/owner-a/example/issues/42 | python3 -c 'import hashlib,json,sys; b=json.load(sys.stdin)["body"]; print(b); print("Issue-body-sha256:",hashlib.sha256(b.encode("utf-8")).hexdigest())'
-```
-
-Review that **same snapshot** and its hash before posting or approving the comment. The preview digest binds the literal pin via the comment revision; preview shows the pin, not the issue body. Before the first coding prompt the host reads the issue by repository ID, checks the pin and includes the exact body in the prompt as `approvedIssueBody`. Conflicting or malformed pins, a missing or changed body, or a combined JSON payload larger than 16 KiB stop the task rather than falling back to unapproved requirements. A quota continuation retains the original assignment in its checkpoint; it does not reload the issue body. Neither the pin nor the body's contents can change the locally authorized repository, tools, credentials, verification or publication.
+Native issue intake uses [the bridge's approval comment](docs/v2-mvp.md#github-issue-control).
+For the older dispatcher described here, put the full assignment in the approved comment.
+Do not start that dispatcher when evaluating the native flow.
 
 ## Limits and residual risks
 

@@ -34,6 +34,11 @@ public final class PiBridge {
                    java -jar pi-bridge-0.0.6-SNAPSHOT.jar github resume|quota-check config.yaml /absolute/queue-dir task-id
                        base-commit image [seconds] '["test-command","argument"]'
                    java -jar pi-bridge-0.0.6-SNAPSHOT.jar github reconcile config.yaml /absolute/queue-dir task-id
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar coordinator run ROOT CLONE OWNER/REPO REPO-ID BASE-BRANCH PI AGENT-DIR
+                       PROVIDER MODEL THINKING ISSUE [--submit|--confirm-stopped]
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar issues poll /absolute/config.json [--once]
+                   java -jar pi-bridge-0.0.6-SNAPSHOT.jar issues recover /absolute/config.json OWNER/REPO ISSUE --confirm-stopped
+            coordinator run is local and foreground only; --submit reads a trusted assignment from stdin.
             GitHub resume inspects state unless PI_BRIDGE_QUOTA_RESUME=owner-confirmed. quota-check is off by default (see GITHUB.md).
             Queue commands use SQLite JNI; use --enable-native-access=ALL-UNNAMED before -jar.""";
 
@@ -80,6 +85,12 @@ public final class PiBridge {
         if (args.length == 1 && "--help".equals(args[0])) {
             out.println(USAGE);
             return 0;
+        }
+        if (args.length > 0 && "coordinator".equals(args[0])) {
+            return CoordinatorCli.run(args, env, input, out, err);
+        }
+        if (args.length > 0 && "issues".equals(args[0])) {
+            return IssueControlCli.run(args, env, err);
         }
         if (args.length > 0 && "github".equals(args[0])) {
             return GithubCli.run(args, env, out, err);

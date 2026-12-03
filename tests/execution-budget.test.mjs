@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { ExecutionBudget, readPreviousBudget } from '../worker/execution-budget.mjs';
 import { workspaceFingerprint } from '../worker/budget-runtime.mjs';
+import { createHash } from 'node:crypto';
+import { NativeQuotaBudget, verifyPreparedPi } from '../worker/native-quota-runtime.mjs';
 
 const sample = {input: 120, output: 30, cacheRead: 1500, cacheWrite: 10, cost: {total: 0.003}};
 const model = {provider: 'fixture', id: 'test'};
@@ -44,6 +46,62 @@ function fixture(overrides = {}, previous, accountHash) {
     return {budget, send, stop, saved: () => saved, sends: () => sends,
         time: t => { now = t; }, tree: t => { tree = t; }};
 }
+
+function nativeFailure(status, error, headers = new Headers(), streamError = false) {
+    let saved;
+    const quota = new NativeQuotaBudget(defaults, {clock: () => 0, wallClock: () => epoch, persist: value => { saved = value; }});
+    const ticket = quota.begin(undefined, false);
+    quota.reserve(ticket, undefined, model, {}, {messages: []});
+    quota.recordProviderFailure(ticket, status, error, headers, streamError);
+    quota.finish(ticket, null, false, {success: false});
+    return {quota, ledger: saved};
+}
+
+test('native quota classifies typed failures and uses the latest supported reset evidence', () => {
+    const headers = new Headers({'retry-after': '90', 'retry-after-ms': '120000'});
+    const {quota, ledger} = nativeFailure(429, {code: 'usage_limit_reached', resets_at: epoch / 1000 + 300}, headers);
+    assert.equal(ledger.providerFailure, 'QUOTA_EXHAUSTED');
+    assert.equal(ledger.providerRetryAtMillis, epoch + 300_000);
+    assert.equal(quota.allowsLocalWork(), false);
+    assert.throws(() => quota.begin(undefined, false));
+    assert.equal(nativeFailure(429, {type: 'rate_limit_exceeded'}, headers).ledger.providerFailure, 'RATE_LIMITED');
+    assert.equal(nativeFailure(503, {}).ledger.providerFailure, 'TEMPORARY_PROVIDER');
+    assert.equal(nativeFailure(200, {code: 'server_error'}, new Headers(), true).ledger.providerFailure, 'TEMPORARY_PROVIDER');
+});
+
+test('native quota never treats ambiguous or permanent errors as temporary', () => {
+    assert.equal(nativeFailure(429, {message: 'usage_limit_reached'}).ledger.providerFailure, 'AMBIGUOUS_RATE_LIMIT');
+    assert.equal(nativeFailure(429, {code: 'insufficient_quota'}).ledger.providerFailure, 'AMBIGUOUS_RATE_LIMIT');
+    assert.equal(nativeFailure(401, {code: 'usage_limit_reached'}).ledger.providerFailure, 'AUTH_OR_ENTITLEMENT');
+    assert.equal(nativeFailure(402, {}).ledger.providerFailure, 'BILLING_CONFIGURATION');
+    assert.equal(nativeFailure(503, {code: 'invalid_request_error'}).ledger.providerFailure, 'PROVIDER_ERROR');
+    assert.equal(nativeFailure(429, {code: 'rate_limit_exceeded', type: 'insufficient_permissions'})
+        .ledger.providerFailure, 'PROVIDER_ERROR');
+});
+
+test('native preload refuses a provider copy shadowing the manifest', () => {
+    const work = mkdtempSync(join(tmpdir(), 'quota-prepare-'));
+    try {
+        const modules = join(work, 'node_modules', '@earendil-works');
+        const cli = 'pi-coding-agent/dist/cli.js';
+        const files = [cli, 'pi-coding-agent/package.json', 'pi-coding-agent/dist/core/sdk.js',
+            'pi-coding-agent/dist/core/agent-session.js', 'pi-ai/package.json', 'pi-ai/dist/compat.js',
+            'pi-ai/dist/api/openai-codex-responses.lazy.js', 'pi-ai/dist/api/openai-codex-responses.js',
+            'pi-ai/dist/api/openai-responses-shared.js'];
+        const manifest = {};
+        for (const file of files) {
+            const path = join(modules, file);
+            const bytes = file.endsWith('package.json') ? '{"version":"1.7.0"}' : file;
+            mkdirSync(dirname(path), {recursive: true});
+            writeFileSync(path, bytes);
+            manifest[file] = createHash('sha256').update(bytes).digest('hex');
+        }
+        writeFileSync(join(modules, 'pi-coding-agent/.pi-bridge-budget.json'), JSON.stringify(manifest));
+        assert.doesNotThrow(() => verifyPreparedPi(join(modules, cli)));
+        mkdirSync(join(modules, 'pi-coding-agent/node_modules/@earendil-works/pi-ai'), {recursive: true});
+        assert.throws(() => verifyPreparedPi(join(modules, cli)), /different provider package/);
+    } finally { rmSync(work, {recursive: true, force: true}); }
+});
 
 function batch(i, {command = 'mvn verify', error = false, output = 'synthetic', tools = 1} = {}) {
     const calls = Array.from({length: tools}, (_, n) => ({type: 'toolCall', id: `${i}-${n}`, name: 'bash', arguments: {command}}));
