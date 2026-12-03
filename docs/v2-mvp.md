@@ -257,7 +257,9 @@ ChatGPT SSE endpoint is supported; other providers use the normal path.
   not. No fallback model or provider is selected.
 - After an RPC-settled assistant error and clean shutdown, SQLite atomically
   stores the wait reason, next eligible time, account/policy binding, attempt
-  count and trusted ledger. Missing or torn sessions are not resumed. The
+  count and trusted ledger. The transcript is flushed and fingerprinted before
+  that commit; an older, missing, changed or torn transcript is not resumed.
+  The account cooldown survives completion of the task that set it. The
   eligible time is the later of a valid `Retry-After`/`retry-after-ms` or
   structured quota reset and a bounded exponential backoff with jitter.
   Nothing is sent to check availability. A due continuation is a real,

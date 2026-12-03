@@ -285,7 +285,7 @@ final class TaskCoordinator implements AutoCloseable {
         if ((newFollowUp || quotaResume) && resume == null) {
             throw new IOException("No recorded Pi session for continuation");
         }
-        if (resume != null && !continuable(execution, resume, issue, newFollowUp, quotaResume)) {
+        if (resume != null && !continuable(execution, resume, issue, newFollowUp, quotaResume ? previous : null)) {
             var evidence = new Checkpoint(execution.base(), null, 0, execution.continuations(), task.sessionPath(), null);
             var blocked = store.advance(execution, State.RECOVERY_REQUIRED, evidence);
             return blocked.task();
@@ -311,14 +311,19 @@ final class TaskCoordinator implements AutoCloseable {
         return quota.policy().account().equals(previous.account()) && previous.retries() < quota.policy().maxRetries();
     }
 
-    private boolean continuable(Execution execution, Path session, int issue, boolean followUp, boolean quota) throws IOException {
-        if ((!quota && execution.continuations() != 0) || !Files.exists(session, LinkOption.NOFOLLOW_LINKS)) {
+    private boolean continuable(Execution execution,
+            Path session,
+            int issue,
+            boolean followUp,
+            NativeQuota.@Nullable Wait quota) throws IOException {
+        if ((quota == null && execution.continuations() != 0) || !Files.exists(session, LinkOption.NOFOLLOW_LINKS)) {
             return false;
         }
         Path checkout = worktrees.path(issue);
         var id = execution.task().id();
-        if (quota) {
-            return runner.hasProviderFailureTurn(checkout, id, session);
+        if (quota != null) {
+            String expected = quota.transcript();
+            return expected != null && expected.equals(runner.providerCheckpoint(checkout, id, session, false));
         }
         return followUp ? runner.hasCompletedTurn(checkout, id, session) : runner.canContinue(checkout, id, session);
     }
@@ -361,13 +366,15 @@ final class TaskCoordinator implements AutoCloseable {
                 var signal = attempt.signal();
                 if (signal != null) {
                     int retries = reservation == null ? 0 : reservation.retries();
-                    var wait = NativeQuota.schedule(quota.policy(), quota.binding(), signal, retries, clock, jitter);
                     Path session = result.session();
-                    if (retries < quota
-                            .policy()
-                            .maxRetries() && session != null && runner.hasProviderFailureTurn(checkout, task.id(), session)) {
-                        next = State.WAITING_QUOTA;
+                    String transcript = null;
+                    if (retries < quota.policy().maxRetries() && session != null) {
+                        transcript = runner.providerCheckpoint(checkout, task.id(), session, true);
+                        if (transcript != null) {
+                            next = State.WAITING_QUOTA;
+                        }
                     }
+                    var wait = NativeQuota.schedule(quota.policy(), quota.binding(), signal, retries, clock, jitter, transcript);
                     return store.advance(current, next, checkpoint, wait).task();
                 }
             }

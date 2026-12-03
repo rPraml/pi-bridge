@@ -587,6 +587,46 @@ class GithubIssueControlTest {
         assertEquals(1, prompts().size());
     }
 
+    @Test
+    void rolledBackTranscriptCannotPassTheNewerQuotaCheckpoint() throws Exception {
+        configureQuota();
+        reactions(request(), 43, 4);
+        Files.writeString(temp.resolve("provider-failure"), "RATE_LIMITED:0");
+        assertEquals(0, poll(), diagnostic);
+        var session = Path.of(prompts().getFirst().path("file").stringValue());
+        byte[] old = Files.readAllBytes(session);
+        now = Instant.ofEpochMilli(quota().due());
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(2, prompts().size());
+        Files.write(session, old); // Intact, also ends with an assistant error, but from an older turn.
+        now = Instant.ofEpochMilli(quota().due());
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(2, prompts().size());
+        assertEquals(TaskStore.State.RECOVERY_REQUIRED, task(7).state());
+    }
+
+    @Test
+    void adoptingAnExistingPrDoesNotClearThePreviousAccountCooldown() throws Exception {
+        configureQuota();
+        reactions(request(), 43, 4);
+        Files.writeString(temp.resolve("provider-failure"), "RATE_LIMITED:0");
+        assertEquals(0, poll(), diagnostic);
+        long due = quota().due();
+        var json = (ObjectNode) PiRpc.JSON.readTree(Files.readString(config));
+        var settings = (ObjectNode) json.path("repositories").path(0).path("quota");
+        settings.put("accountSha256", "b".repeat(64));
+        Files.writeString(config, json.toString());
+        var pr = fixtures.putArray(REPO + "/pulls").addObject().put("number", 19).put("state", "open");
+        pr.putObject("head").put("ref", "pi-bridge/issue-7").putObject("repo").put("id", 123);
+        pr.putObject("base").put("ref", "main").putObject("repo").put("id", 123);
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(19L, task(7).prNumber());
+        try (var store = new TaskStore(root.resolve("tasks.sqlite"))) {
+            assertEquals(due, store.quotaUntil("a".repeat(64)));
+        }
+        assertEquals(1, prompts().size());
+    }
+
     private void configureQuota() throws IOException {
         var runtime = Files.writeString(temp.resolve("synthetic-preload.mjs"), "// verified by the fake Pi process only\n");
         var json = (ObjectNode) PiRpc.JSON.readTree(Files.readString(config));

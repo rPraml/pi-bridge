@@ -151,5 +151,10 @@ patch(join(aiDist, 'api/openai-responses-shared.js'), 'b3a84cba157b7284d56ecf1b3
             }
             const inputDetails = response.usage.input_tokens_details;`],
 ]);
+// Seal the ESM entry, manifest and lazy import route used by the native preload.
+for (const file of ['pi-coding-agent/dist/cli.js', 'pi-coding-agent/package.json',
+    join(aiDist, '../package.json'), join(aiDist, 'compat.js'), join(aiDist, 'api/openai-codex-responses.lazy.js')]) {
+    patched[file] = createHash('sha256').update(readFileSync(join(modules, file))).digest('hex');
+}
 writeFileSync(join(modules, 'pi-coding-agent', '.pi-bridge-budget.json'), JSON.stringify(patched));
 symlinkSync(join(modules, aiDist), join(process.argv[3] ?? '/opt/pi-bridge', 'pi-ai-dist'));

@@ -51,17 +51,23 @@ final class NativeQuota {
     record Signal(Reason reason, long providerRetryAt, String ledger) {
     }
 
-    record Wait(String account, String binding, Reason reason, long due, int retries, String ledger) {
+    record Wait(String account, String binding, Reason reason, long due, int retries, String ledger, @Nullable String transcript) {
         Wait reserve() {
-            return new Wait(account, binding, reason, due, retries + 1, ledger);
+            return new Wait(account, binding, reason, due, retries + 1, ledger, transcript);
         }
     }
 
-    static Wait schedule(Policy policy, String binding, Signal signal, int retries, Clock clock, DoubleSupplier jitter) {
+    static Wait schedule(Policy policy,
+            String binding,
+            Signal signal,
+            int retries,
+            Clock clock,
+            DoubleSupplier jitter,
+            @Nullable String transcript) {
         long base = Math.min(policy.maxSeconds(), (long) policy.initialSeconds() << retries) * 1000;
         long delay = Math.min(policy.maxSeconds() * 1000L, base + (long) (base * jitter.getAsDouble() / 2));
         long due = Math.max(clock.millis() + delay, signal.providerRetryAt());
-        return new Wait(policy.account(), binding, signal.reason(), due, retries, signal.ledger());
+        return new Wait(policy.account(), binding, signal.reason(), due, retries, signal.ledger(), transcript);
     }
 
     static final class Attempt implements AutoCloseable {

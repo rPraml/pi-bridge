@@ -97,10 +97,10 @@ public final class TaskStore implements AutoCloseable {
             statement.execute("""
                     CREATE TABLE IF NOT EXISTS native_quota(
                       task TEXT PRIMARY KEY REFERENCES v2_tasks(id), account TEXT NOT NULL, binding TEXT NOT NULL,
-                      reason TEXT NOT NULL, due INTEGER NOT NULL, retries INTEGER NOT NULL, ledger TEXT NOT NULL
+                      reason TEXT NOT NULL, due INTEGER NOT NULL, retries INTEGER NOT NULL, ledger TEXT NOT NULL, transcript TEXT
                     )
                     """);
-            statement.execute("CREATE INDEX IF NOT EXISTS native_quota_account ON native_quota(account,due)");
+            statement.execute("CREATE TABLE IF NOT EXISTS native_quota_cooldowns(account TEXT PRIMARY KEY, due INTEGER NOT NULL)");
             statement.execute("""
                     CREATE TABLE IF NOT EXISTS issue_approval_requests(
                       issue INTEGER PRIMARY KEY, digest TEXT NOT NULL, nonce TEXT NOT NULL, comment INTEGER
@@ -376,13 +376,15 @@ public final class TaskStore implements AutoCloseable {
                 var reason = NativeQuota.Reason.valueOf(rs.getString("reason"));
                 String account = rs.getString("account");
                 String binding = rs.getString("binding");
-                return new NativeQuota.Wait(account, binding, reason, rs.getLong("due"), rs.getInt("retries"), rs.getString("ledger"));
+                var ledger = rs.getString("ledger");
+                var transcript = rs.getString("transcript");
+                return new NativeQuota.Wait(account, binding, reason, rs.getLong("due"), rs.getInt("retries"), ledger, transcript);
             }
         }
     }
 
     long quotaUntil(String account) throws SQLException {
-        try (var query = connection.prepareStatement("SELECT max(due) FROM native_quota WHERE account=?")) {
+        try (var query = connection.prepareStatement("SELECT due FROM native_quota_cooldowns WHERE account=?")) {
             query.setString(1, account);
             try (var rs = query.executeQuery()) {
                 return rs.next() ? rs.getLong(1) : 0;
@@ -446,9 +448,10 @@ public final class TaskStore implements AutoCloseable {
 
     private void writeQuota(String id, NativeQuota.Wait wait) throws SQLException {
         try (var insert = connection.prepareStatement("""
-                INSERT INTO native_quota(task,account,binding,reason,due,retries,ledger) VALUES(?,?,?,?,?,?,?)
+                INSERT INTO native_quota(task,account,binding,reason,due,retries,ledger,transcript) VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(task) DO UPDATE SET account=excluded.account,binding=excluded.binding,
-                  reason=excluded.reason,due=excluded.due,retries=excluded.retries,ledger=excluded.ledger
+                  reason=excluded.reason,due=excluded.due,retries=excluded.retries,ledger=excluded.ledger,
+                  transcript=excluded.transcript
                 """)) {
             insert.setString(1, id);
             insert.setString(2, wait.account());
@@ -457,7 +460,16 @@ public final class TaskStore implements AutoCloseable {
             insert.setLong(5, wait.due());
             insert.setInt(6, wait.retries());
             insert.setString(7, wait.ledger());
+            insert.setString(8, wait.transcript());
             insert.executeUpdate();
+        }
+        try (var cooldown = connection.prepareStatement("""
+                INSERT INTO native_quota_cooldowns(account,due) VALUES(?,?)
+                ON CONFLICT(account) DO UPDATE SET due=max(due,excluded.due)
+                """)) {
+            cooldown.setString(1, wait.account());
+            cooldown.setLong(2, wait.due());
+            cooldown.executeUpdate();
         }
     }
 

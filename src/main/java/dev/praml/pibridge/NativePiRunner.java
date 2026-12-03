@@ -3,6 +3,7 @@ package dev.praml.pibridge;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -195,8 +196,29 @@ final class NativePiRunner {
         return List.of("user", "toolResult", "assistant:toolUse", "assistant:aborted").contains(sessionTail(work, id, file));
     }
 
-    boolean hasProviderFailureTurn(Path work, UUID id, Path file) throws IOException {
-        return "assistant:error".equals(sessionTail(work, id, file));
+    @Nullable String providerCheckpoint(Path work, UUID id, Path file, boolean seal) throws IOException {
+        if (!"assistant:error".equals(sessionTail(work, id, file))) {
+            return null;
+        }
+        if (seal) {
+            var write = java.nio.file.StandardOpenOption.WRITE;
+            var parent = file.getParent();
+            try (var channel = FileChannel.open(file, write, LinkOption.NOFOLLOW_LINKS); var directory = FileChannel.open(parent)) {
+                channel.force(true);
+                directory.force(true);
+            }
+        }
+        try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                digest.update(buffer, 0, count);
+            }
+            return java.util.HexFormat.of().formatHex(digest.digest());
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
     }
 
     boolean hasCompletedTurn(Path work, UUID id, Path file) throws IOException {
