@@ -173,6 +173,14 @@ final class NativePiRunner {
     }
 
     boolean canContinue(Path work, UUID id, Path file) throws IOException {
+        return List.of("user", "toolResult", "assistant:toolUse", "assistant:aborted").contains(sessionTail(work, id, file));
+    }
+
+    boolean hasCompletedTurn(Path work, UUID id, Path file) throws IOException {
+        return "assistant:stop".equals(sessionTail(work, id, file));
+    }
+
+    private String sessionTail(Path work, UUID id, Path file) throws IOException {
         validateSession(file, sessions.resolve("coding-" + id), id, work);
         long size = Files.size(file);
         if (size > 32L * 1024 * 1024) {
@@ -181,7 +189,7 @@ final class NativePiRunner {
         try (var channel = java.nio.channels.FileChannel.open(file, LinkOption.NOFOLLOW_LINKS)) {
             var tail = java.nio.ByteBuffer.allocate(1);
             if (size == 0 || channel.read(tail, size - 1) != 1 || tail.get(0) != '\n') {
-                return false;
+                return "";
             }
         }
         boolean user = false;
@@ -191,7 +199,7 @@ final class NativePiRunner {
             for (String line; (line = input.readLine()) != null; ) {
                 var node = JSON.readTree(line);
                 if (node == null || !node.isObject() || !node.path("type").isString()) {
-                    return false;
+                    return "";
                 }
                 if (!"message".equals(node.path("type").stringValue())) {
                     continue;
@@ -202,13 +210,13 @@ final class NativePiRunner {
                     user = true;
                 }
                 if (!"system".equals(role)) {
-                    last = "assistant".equals(role) ? message.path("stopReason").stringValue("") : role;
+                    last = "assistant".equals(role) ? "assistant:" + message.path("stopReason").stringValue("") : role;
                 }
             }
         } catch (tools.jackson.core.JacksonException e) {
-            return false; // No repair or replay of torn or unrecognized history.
+            return ""; // No repair or replay of torn or unrecognized history.
         }
-        return user && List.of("user", "toolResult", "toolUse", "aborted").contains(last);
+        return user ? last : "";
     }
 
     private static Path checkState(JsonNode state, Path slot, UUID id, @Nullable Path expected, Profile profile) throws RpcFailure {

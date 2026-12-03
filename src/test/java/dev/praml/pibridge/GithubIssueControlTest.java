@@ -61,7 +61,7 @@ class GithubIssueControlTest {
                     counter = base / 'read-counter'
                     reads = int(counter.read_text()) if counter.exists() else 0
                     counter.write_text(str(reads + 1))
-                    data = data['value'] if reads < data['afterReads'] else 503
+                    data = data['value'] if reads < data['afterReads'] else data.get('then', 503)
                 status = data if isinstance(data,int) else 200
                 print(f'HTTP/2 {status} Fixture\\nDate: Thu, 01 Jan 2026 00:00:00 GMT\\nContent-Type: application/json\\n')
                 print(json.dumps(data if status == 200 else {'message':'temporary synthetic failure'}))
@@ -86,6 +86,7 @@ class GithubIssueControlTest {
                     kind = command['type']
                     ack = dict(id=command['id'], type='response', command=kind, success=True)
                     if kind == 'get_state':
+                        (pathlib.Path(__file__).parent / 'pi-started').touch()
                         send(**ack, data=dict(sessionId=sid, sessionFile=str(file), isStreaming=False,
                              isCompacting=False, pendingMessageCount=0, thinkingLevel=arg('--thinking'),
                              model=dict(provider=arg('--provider'), id=arg('--model'))))
@@ -96,14 +97,21 @@ class GithubIssueControlTest {
                     elif kind == 'prompt':
                         if not resumed:
                             file.write_text(json.dumps(dict(type='session', id=sid, cwd=os.getcwd())) + '\\n')
+                        directory = pathlib.Path(__file__).parent
+                        exiting = (directory / 'exit-after-prompt').exists()
                         with file.open('a') as transcript:
-                            message = dict(role='assistant', stopReason='stop')
-                            transcript.write(json.dumps(dict(type='message', message=message)) + '\\n')
+                            user = dict(role='user', content=command['message'])
+                            transcript.write(json.dumps(dict(type='message', message=user)) + '\\n')
+                            if not exiting:
+                                message = dict(role='assistant', stopReason='stop')
+                                transcript.write(json.dumps(dict(type='message', message=message)) + '\\n')
                         with (pathlib.Path(__file__).parent / 'prompts').open('a') as log:
                             record = dict(prompt=command['message'], resumed=resumed, file=str(file), model=arg('--model'))
                             log.write(json.dumps(record) + '\\n')
                         send(**ack, data=dict(disposition='started'))
                         send(type='agent_start')
+                        if exiting:
+                            sys.exit(1)
                         send(type='message_end', message=dict(role='assistant', stopReason='stop', content=[]))
                         send(type='agent_settled', aborted=False)
                     else:
@@ -287,6 +295,82 @@ class GithubIssueControlTest {
         }
     }
 
+    @Test
+    void revokedApprovalAfterPiStartedStillPreventsThePrompt() throws Exception {
+        comments(comment(33, 42, 1, pin("Implement a synthetic change.")));
+        reactions(33, 43, 2);
+        String endpoint = commentPath(33) + "/reactions";
+        var approval = fixtures.path(endpoint);
+        var scripted = fixtures.putObject(endpoint).put("afterReads", 3);
+        scripted.set("value", approval);
+        scripted.putArray("then");
+        assertEquals(1, poll(), diagnostic);
+        assertTrue(Files.exists(temp.resolve("pi-started")));
+        assertTrue(diagnostic.contains("prompt fence"), diagnostic);
+        assertFalse(last().fenced());
+        assertTrue(prompts().isEmpty());
+        fixtures.set(endpoint, approval);
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(1, prompts().size());
+    }
+
+    @Test
+    void damagedSessionCannotReceiveAnApprovedFollowUp() throws Exception {
+        acceptInitial();
+        var session = Path.of(prompts().getFirst().path("file").stringValue());
+        Files.writeString(session, "{torn", java.nio.file.StandardOpenOption.APPEND);
+        comments(comment(34, 42, 4, "pi-bridge: continue\nFollow-up."));
+        reactions(34, 43, 5);
+        assertEquals(0, poll(), diagnostic);
+        assertEquals(1, prompts().size());
+        assertFalse(last().fenced());
+        try (var store = new TaskStore(root.resolve("tasks.sqlite"))) {
+            assertEquals(TaskStore.State.RECOVERY_REQUIRED, store.find("owner/repo", 7).orElseThrow().state());
+        }
+    }
+
+    @Test
+    void fencedFollowUpIsNotReplayedAfterAnAbruptExit() throws Exception {
+        acceptInitial();
+        comments(comment(35, 42, 4, "pi-bridge: continue\nUnique follow-up instructions."));
+        reactions(35, 43, 5);
+        Files.createFile(temp.resolve("exit-after-prompt"));
+        assertEquals(1, poll(), diagnostic);
+        assertTrue(last().fenced());
+        Files.delete(temp.resolve("exit-after-prompt"));
+        assertEquals(0, cli("recover", config.toString(), "owner/repo", "7", "--confirm-stopped"), diagnostic);
+        var observed = prompts();
+        assertEquals(3, observed.size());
+        var recovered = observed.getLast();
+        assertEquals(observed.getFirst().path("file"), recovered.path("file"));
+        String text = recovered.path("prompt").stringValue();
+        assertTrue(text.contains("Continue the existing task"));
+        assertFalse(text.contains("Unique follow-up instructions"));
+    }
+
+    @Test
+    void explicitRecoveryCannotIgnoreAnotherUnsettledRepository() throws Exception {
+        assertEquals(0, poll(), diagnostic);
+        try (var store = new TaskStore(root.resolve("tasks.sqlite"))) {
+            var checkout = root.resolve("worktrees/issue-7");
+            var task = store.enqueue("owner/repo", 7, "pi-bridge/issue-7", checkout, "synthetic");
+            store.advance(task, TaskStore.State.PREPARING, new TaskStore.Checkpoint(null, null, 0, 0, null, null));
+        }
+        var mode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"));
+        Path other = Files.createDirectory(temp.resolve("other-root"), mode);
+        Path clone = temp.resolve("other-clone");
+        git(temp, "clone", temp.resolve("remote").toString(), clone.toString());
+        var json = (ObjectNode) PiRpc.JSON.readTree(Files.readString(config));
+        var entries = json.withArray("repositories");
+        var second = (ObjectNode) entries.path(0).deepCopy();
+        second.put("root", other.toString()).put("clone", clone.toString()).put("repository", "owner/other").put("repositoryId", 124);
+        entries.add(second);
+        Files.writeString(config, json.toString());
+        assertEquals(1, cli("recover", config.toString(), "owner/other", "7", "--confirm-stopped"), diagnostic);
+        assertTrue(diagnostic.contains("other unsettled task"), diagnostic);
+        assertTrue(prompts().isEmpty());
+    }
+
     private void acceptInitial() throws Exception {
         comments(comment(20, 42, 1, pin("Implement a synthetic change.")));
         reactions(20, 43, 2);
@@ -294,12 +378,17 @@ class GithubIssueControlTest {
     }
 
     private int poll() throws IOException {
+        return cli("poll", config.toString(), "--once");
+    }
+
+    private int cli(String... arguments) throws IOException {
         Files.writeString(temp.resolve("fixtures.json"), fixtures.toString());
         var error = new ByteArrayOutputStream();
         int result;
         try (var err = new PrintStream(error, true, StandardCharsets.UTF_8)) {
-            var args = new String[]{"issues", "poll", config.toString(), "--once"};
-            result = IssueControlCli.run(args, Map.of("PI_BRIDGE_GH", gh.toString()), err);
+            var args = new ArrayList<>(List.of("issues"));
+            args.addAll(List.of(arguments));
+            result = IssueControlCli.run(args.toArray(String[]::new), Map.of("PI_BRIDGE_GH", gh.toString()), err);
         }
         diagnostic = error.toString(StandardCharsets.UTF_8);
         return result;

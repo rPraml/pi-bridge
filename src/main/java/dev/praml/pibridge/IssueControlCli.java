@@ -43,6 +43,10 @@ final class IssueControlCli {
                             .filter(r -> r.slug().equalsIgnoreCase(args[3]))
                             .findFirst()
                             .orElseThrow(() -> new IllegalArgumentException("Repository is not configured"));
+                    var pending = opened.unsettled();
+                    if (pending != null && (!pending.repository().slug().equals(repo.slug()) || pending.issue() != issue)) {
+                        throw new IOException("Resolve the other unsettled task before explicit recovery");
+                    }
                     repo.control().recover(issue, true);
                     return 0;
                 }
@@ -82,6 +86,9 @@ final class IssueControlCli {
     private record Managed(String slug, TaskCoordinator coordinator, GithubIssueControl control) {
     }
 
+    private record Unsettled(Managed repository, int issue) {
+    }
+
     private static final class Opened implements AutoCloseable {
         private final List<Managed> repositories = new ArrayList<>();
 
@@ -92,20 +99,23 @@ final class IssueControlCli {
             repositories.add(new Managed(repo.coordinator().repository(), coordinator, control));
         }
 
-        void poll() throws IOException, SQLException, InterruptedException, RpcFailure {
-            @Nullable Managed recovery = null;
-            int issue = 0;
+        @Nullable Unsettled unsettled() throws IOException, SQLException {
+            @Nullable Unsettled recovery = null;
             for (var repo : repositories) {
-                for (int pending : repo.coordinator().store().unsettledIssues()) {
+                for (int issue : repo.coordinator().store().unsettledIssues()) {
                     if (recovery != null) {
-                        throw new IOException("Multiple unsettled installations; resolve them before polling");
+                        throw new IOException("Multiple unsettled installations; inspect them before continuing");
                     }
-                    issue = pending;
-                    recovery = repo;
+                    recovery = new Unsettled(repo, issue);
                 }
             }
+            return recovery;
+        }
+
+        void poll() throws IOException, SQLException, InterruptedException, RpcFailure {
+            var recovery = unsettled();
             if (recovery != null) {
-                recovery.control().recover(issue, false);
+                recovery.repository().control().recover(recovery.issue(), false);
                 return;
             }
             for (var repo : repositories) {

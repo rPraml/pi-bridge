@@ -64,6 +64,15 @@ final class TaskCoordinator implements AutoCloseable {
     private record IssueRun(IssueAssignment event, Authorization authorization) {
     }
 
+    private static final class PromptAuthorizationFailure extends IOException {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
+
+        PromptAuthorizationFailure(Exception cause) {
+            super("Could not verify issue approval at the Pi prompt fence: " + cause.getMessage(), cause);
+        }
+    }
+
     private final Path root;
     private final FileChannel lock;
     private final TaskStore store;
@@ -228,7 +237,7 @@ final class TaskCoordinator implements AutoCloseable {
         if (newFollowUp && resume == null) {
             throw new IOException("Follow-up has no recorded Pi session");
         }
-        if (resume != null && !newFollowUp && !continuable(execution, resume, issue)) {
+        if (resume != null && !continuable(execution, resume, issue, newFollowUp)) {
             var evidence = new Checkpoint(execution.base(), null, 0, execution.continuations(), task.sessionPath(), null);
             var blocked = store.advance(execution, State.RECOVERY_REQUIRED, evidence);
             return blocked.task();
@@ -245,14 +254,18 @@ final class TaskCoordinator implements AutoCloseable {
             prompt = event.prompt();
         }
         boolean reuseSlot = state == State.STARTING || state == State.INTERRUPTED;
-        return execute(issue, execution, resume, reuseSlot, profile, prompt, resume != null && !newFollowUp);
+        boolean recovery = resume != null && !newFollowUp;
+        var authorization = issueRun == null ? null : issueRun.authorization();
+        return execute(issue, execution, resume, reuseSlot, profile, prompt, recovery, authorization);
     }
 
-    private boolean continuable(Execution execution, Path session, int issue) throws IOException {
+    private boolean continuable(Execution execution, Path session, int issue, boolean followUp) throws IOException {
         if (execution.continuations() != 0 || !Files.exists(session, LinkOption.NOFOLLOW_LINKS)) {
             return false;
         }
-        return runner.canContinue(worktrees.path(issue), execution.task().id(), session);
+        Path checkout = worktrees.path(issue);
+        var id = execution.task().id();
+        return followUp ? runner.hasCompletedTurn(checkout, id, session) : runner.canContinue(checkout, id, session);
     }
 
     private TaskStore.Task execute(int issue,
@@ -261,7 +274,8 @@ final class TaskCoordinator implements AutoCloseable {
             boolean reuseEmptySlot,
             NativePiRunner.Profile profile,
             String prompt,
-            boolean recovery) throws SQLException, IOException, InterruptedException, RpcFailure {
+            boolean recovery,
+            @Nullable Authorization authorization) throws SQLException, IOException, InterruptedException, RpcFailure {
         checkShutdown();
         var task = execution.task();
         String base = requiredBase(execution);
@@ -270,6 +284,7 @@ final class TaskCoordinator implements AutoCloseable {
         try {
             int nextCount = count + (recovery ? 1 : 0);
             NativePiRunner.PromptFence fence = (session, pid) -> {
+                verifyAtFence(authorization);
                 try {
                     advance(starting, State.RUNNING, base, boot, pid, nextCount, session.toString(), null);
                 } catch (SQLException e) {
@@ -285,18 +300,40 @@ final class TaskCoordinator implements AutoCloseable {
             return advance(current, next, base, null, 0, current.continuations(), current.task().sessionPath(), null).task();
         } catch (RpcFailure e) {
             if (e.kind == RpcFailure.Kind.CANCELLED && e.getSuppressed().length == 0) {
-                // The normal shutdown hook interrupted the caller; PiRpc closed without an uncertain cleanup.
-                boolean interrupted = Thread.interrupted();
-                try {
-                    var current = store.execution(task.id());
-                    advance(current, State.INTERRUPTED, base, null, 0, current.continuations(), current.task().sessionPath(), null);
-                } finally {
-                    if (interrupted) {
-                        Thread.currentThread().interrupt();
-                    }
-                }
+                markInterrupted(task.id(), base);
             }
             throw e;
+        } catch (PromptAuthorizationFailure e) {
+            if (e.getSuppressed().length == 0) {
+                // The prompt was never sent and PiRpc confirmed cleanup of the observed tree.
+                markInterrupted(task.id(), base);
+            }
+            throw e;
+        }
+    }
+
+    private static void verifyAtFence(@Nullable Authorization authorization) throws IOException {
+        if (authorization != null) {
+            try {
+                authorization.verify();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new PromptAuthorizationFailure(e);
+            } catch (IOException e) {
+                throw new PromptAuthorizationFailure(e);
+            }
+        }
+    }
+
+    private void markInterrupted(UUID id, String base) throws SQLException {
+        boolean interrupted = Thread.interrupted();
+        try {
+            var current = store.execution(id);
+            advance(current, State.INTERRUPTED, base, null, 0, current.continuations(), current.task().sessionPath(), null);
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

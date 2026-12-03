@@ -173,15 +173,16 @@ model; `standard` is a local alias):
    creation time and then comment ID. Send approvals in that order; an older
    comment approved after a newer turn has been claimed will not be replayed.
    The same session and worktree are reused after the preceding turn settles
-   successfully, provided no remote task branch or associated PR stops the
+   successfully and the transcript is intact, provided no remote task branch or associated PR stops the
    coordinator. Follow-ups inherit the task's effective options and cannot
    change them. Edits to consumed comments never create a new turn.
 
 The caller and approver must both be GitHub `User` records with allowlisted
 numeric IDs. The live observer ID, bots, PR threads, and comments at or before
 activation are excluded. The bridge re-reads the issue, comment and reactions
-before the durable handoff and again before launching Pi. REST reads and a Pi
-launch are not atomic; ambiguous or changed evidence does not authorize work.
+before the durable handoff, before launching Pi, and after startup immediately
+before fencing the prompt. REST reads and an RPC send are not atomic;
+ambiguous or changed evidence does not authorize work.
 Already staged events are retried only against the same evidence after a
 transient API failure. Revoked or edited staged assignments require operator
 reconciliation rather than a silent replacement. Invalid options identify the
